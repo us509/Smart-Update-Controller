@@ -1,7 +1,7 @@
 -- Smart Auto-Update Injector
 -- Language: AndroLua+ (Lua)
 -- Target: Jieshuo Screen Reader Auto-Update System Injector
--- Version: 5.0 (AES-128 + GZIP + Strict Guard + Settings + TTS Guidance)
+-- Version: 5.1 (AES-128 + GZIP + Auto Clean Overwrite + Byte-Safe + Settings + TTS)
 
 require "import"
 import "android.widget.*"
@@ -17,6 +17,7 @@ import "java.util.zip.GZIPOutputStream"
 import "java.util.zip.GZIPInputStream"
 import "java.lang.String"
 import "java.lang.Byte"
+import "java.lang.Runnable"
 import "java.lang.reflect.Array"
 import "java.security.SecureRandom"
 import "javax.crypto.Cipher"
@@ -37,6 +38,7 @@ local pluginsPath = "/storage/emulated/0/解说/Plugins/"
 local toolsPath = "/storage/emulated/0/解说/Tools/"
 local currentSearchPath = pluginsPath
 local whatsappNumber = "923261421100"
+local legacyXorKey = 85
 
 -- 16-byte AES-128 Key bytes
 local aesKeyTable = {83, 35, 57, 117, 33, 109, 65, 50, 64, 120, 75, 55, 38, 112, 81, 52}
@@ -46,6 +48,31 @@ local function getAesKeyBytes()
     chars[i] = string.char(aesKeyTable[i])
   end
   return String(table.concat(chars)).getBytes("UTF-8")
+end
+
+-- Pure Lua XOR (for decoding legacy v4.x xcip backups without bit32 dependency)
+local function pureXor(a, b)
+  local res, bitVal = 0, 1
+  while a > 0 or b > 0 do
+    local aBit = a % 2
+    local bBit = b % 2
+    if aBit ~= bBit then res = res + bitVal end
+    a = math.floor(a / 2)
+    b = math.floor(b / 2)
+    bitVal = bitVal * 2
+  end
+  return res
+end
+
+local function decodeLegacyXcip(hexStr)
+  local t = {}
+  for i = 1, #hexStr, 2 do
+    local b = tonumber(hexStr:sub(i, i + 1), 16)
+    if b then
+      t[#t + 1] = string.char(pureXor(b, legacyXorKey))
+    end
+  end
+  return table.concat(t)
 end
 
 -- Preferences (Save & Load Settings)
@@ -117,7 +144,8 @@ local function doVibrate(durationMs)
     if vibrator and vibrator.hasVibrator() then
       local ms = durationMs or 75
       if Build.VERSION.SDK_INT >= 26 then
-        vibrator.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+        local ve = luajava.bindClass("android.os.VibrationEffect")
+        vibrator.vibrate(ve.createOneShot(ms, ve.DEFAULT_AMPLITUDE))
       else
         vibrator.vibrate(ms)
       end
@@ -154,12 +182,22 @@ local function isInternetConnected()
   return false
 end
 
--- AES-128 CBC + GZIP + Base64 Encryption
-local function aesEncrypt(plainText)
+-- Detect Binary / Compiled Lua Bytecode
+local function isBinaryLua(data)
+  if not data or data == "" then return false end
+  if data:sub(1, 4) == "\27Lua" then return true end
+  if data:find("%z") then return true end
+  return false
+end
+
+-- AES-128 CBC + GZIP + Base64 Encryption (Text & Binary Safe)
+local function aesEncryptRaw(srcBytes)
   local baos = ByteArrayOutputStream()
   local gzos = GZIPOutputStream(baos)
-  local srcBytes = String(plainText or "").getBytes("UTF-8")
-  gzos.write(srcBytes, 0, Array.getLength(srcBytes))
+  local srcLen = Array.getLength(srcBytes)
+  if srcLen > 0 then
+    gzos.write(srcBytes, 0, srcLen)
+  end
   gzos.close()
   local compressed = baos.toByteArray()
 
@@ -177,70 +215,89 @@ local function aesEncrypt(plainText)
   return tostring(Base64.encodeToString(combined.toByteArray(), Base64.NO_WRAP))
 end
 
--- Strict Existing Auto-Update System Detector
--- Returns: "own", "other", or "none"
-local function detectExistingUpdater(targetFolder, code)
-  local safeCode = code or ""
-  local lowerCode = safeCode:lower()
-
-  -- 1. Check for OUR OWN auto-update system (v5.0 or previous v4.x)
-  if safeCode:find("SAUI_ENGINE_V5", 1, true)
-    or safeCode:find("Jieshuo Auto Update Loader", 1, true)
-    or safeCode:find("Secure Encryption Wrapper by Mohammad Usman", 1, true)
-    or safeCode:find("^aes1:")
-    or safeCode:find("^xcip:") then
-    return "own"
-  end
-
-  if File(targetFolder .. "/old_main.lua").exists() and File(targetFolder .. "/version.txt").exists() then
-    return "own"
-  end
-
-  -- 2. Check for THIRD-PARTY / OTHER developer auto-update systems
-  local thirdPartyFiles = {
-    "old_main.lua",
-    "main_old.lua",
-    "backup_main.lua",
-    "original_main.lua",
-    "updater.lua",
-    "auto_update.lua",
-    "autoupdate.lua"
-  }
-  for i = 1, #thirdPartyFiles do
-    if File(targetFolder .. "/" .. thirdPartyFiles[i]).exists() then
-      return "other"
+local function aesEncryptTagged(data)
+  local content = data or ""
+  if isBinaryLua(content) then
+    local rawOut = ByteArrayOutputStream()
+    for i = 1, #content do
+      rawOut.write(content:byte(i))
     end
+    return "aesb:" .. aesEncryptRaw(rawOut.toByteArray())
+  else
+    local srcBytes = String(content).getBytes("UTF-8")
+    return "aes1:" .. aesEncryptRaw(srcBytes)
   end
+end
 
-  local hasVersionFile = File(targetFolder .. "/version.txt").exists()
-    or File(targetFolder .. "/ver.txt").exists()
-  local hasNetworkOrLoader = lowerCode:find("http%.get")
-    or lowerCode:find("http%.download")
-    or lowerCode:find("load%(")
-    or lowerCode:find("loadstring%(")
+local function aesDecryptToByteArray(b64Str)
+  local raw = Base64.decode(b64Str, Base64.DEFAULT)
+  local totalLen = Array.getLength(raw)
+  local bais = ByteArrayInputStream(raw)
+  local iv = Array.newInstance(Byte.TYPE, 16)
+  bais.read(iv, 0, 16)
+  local encLen = totalLen - 16
+  local encBytes = Array.newInstance(Byte.TYPE, encLen)
+  bais.read(encBytes, 0, encLen)
 
-  if hasVersionFile and hasNetworkOrLoader then
-    return "other"
+  local cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+  cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(getAesKeyBytes(), "AES"), IvParameterSpec(iv))
+  local compressed = cipher.doFinal(encBytes)
+
+  local gzis = GZIPInputStream(ByteArrayInputStream(compressed))
+  local out = ByteArrayOutputStream()
+  local buf = Array.newInstance(Byte.TYPE, 4096)
+  while true do
+    local n = gzis.read(buf, 0, 4096)
+    if n < 0 then break end
+    out.write(buf, 0, n)
   end
+  gzis.close()
+  return out.toByteArray()
+end
 
-  local updaterKeywords = {
-    "updateurl", "versionurl", "update_url", "version_url",
-    "autoupdate", "auto_update", "auto%-update",
-    "checkupdate", "check_update",
-    "onlineversion", "serverversion", "localversion"
-  }
-  for i = 1, #updaterKeywords do
-    if lowerCode:find(updaterKeywords[i]) then
-      return "other"
+local function aesDecryptTagged(taggedStr)
+  if taggedStr:find("^aes1:") then
+    local arr = aesDecryptToByteArray(taggedStr:sub(6))
+    return tostring(String(arr, "UTF-8"))
+  elseif taggedStr:find("^aesb:") then
+    local arr = aesDecryptToByteArray(taggedStr:sub(6))
+    local len = Array.getLength(arr)
+    local t = {}
+    for i = 0, len - 1 do
+      local b = Array.getByte(arr, i)
+      if b < 0 then b = b + 256 end
+      t[i + 1] = string.char(b)
     end
+    return table.concat(t)
+  elseif taggedStr:find("^xcip:") then
+    return decodeLegacyXcip(taggedStr:sub(6))
   end
+  return taggedStr
+end
 
-  if (lowerCode:find("http%.get") or lowerCode:find("http%.download"))
-    and (lowerCode:find("update available") or lowerCode:find("new version")) then
-    return "other"
-  end
+-- Check ONLY Line 1 of main.lua to see if OUR auto-update bootloader is already installed
+local function isOurLoaderInstalled(code)
+  local trimmed = (code or ""):gsub("^\239\187\191", ""):gsub("^%s+", "")
+  if trimmed:find("^%-%- SAUI_ENGINE_") then return true end
+  if trimmed:find("^%-%- Target: Jieshuo Auto Update Loader") then return true end
+  return false
+end
 
-  return "none"
+-- Safe Binary File Read / Write Helpers
+local function readFileAll(path)
+  local f = io.open(path, "rb")
+  if not f then return nil end
+  local data = f:read("*a")
+  f:close()
+  return data
+end
+
+local function writeFileAll(path, data)
+  local f = io.open(path, "wb")
+  if not f then return false end
+  f:write(data)
+  f:close()
+  return true
 end
 
 -- Main UI Layout (Local Namespace, Title Only)
@@ -389,12 +446,12 @@ local function openHowToUseDialog()
     "1. Paste your online Main Lua file link in the first box.\n\n" ..
     "2. Paste your online Version file link in the second box.\n\n" ..
     "3. Enter the starting version number (for example, 1.0).\n\n" ..
-    "4. Keep the box unchecked for Plugins, or check it if you want to select from Tools.\n\n" ..
+    "4. Keep the box unchecked for Plugins, or check it to select from Tools.\n\n" ..
     "5. Tap Select Target Extension or Select Target Tool and choose your folder.\n\n" ..
-    "6. Tap Inject Auto-Update System to complete setup.\n\n" ..
+    "6. Tap Inject Auto-Update System to finish setup.\n\n" ..
     "Tips:\n" ..
-    "- Turn on Auto-Copy in Settings if you want the original code copied to your clipboard before injection.\n" ..
-    "- If an extension or tool already has an auto-update system, the injector will notify you and keep it untouched."
+    "- Turn on Auto-Copy in Settings to copy your original code to the clipboard before injection.\n" ..
+    "- If an extension or tool already has our older auto-update system, the injector will cleanly upgrade it while keeping your original code intact."
 
   local guideDialog = AlertDialog.Builder(ctx)
     .setTitle("How to Use")
@@ -449,7 +506,6 @@ ui.btnSettings.setOnClickListener{
           CheckBox,
           id = "chkTone",
           text = "Tone Feedback (Play short sound on open, inject, and update)",
-          checked = getPref("tone_enabled", true),
           layout_width = "fill",
           layout_height = "wrap",
           layout_marginTop = "4dp",
@@ -458,7 +514,6 @@ ui.btnSettings.setOnClickListener{
           CheckBox,
           id = "chkVibrate",
           text = "Vibration Feedback (Vibrate on open, inject, and alerts)",
-          checked = getPref("vibrate_enabled", true),
           layout_width = "fill",
           layout_height = "wrap",
           layout_marginTop = "10dp",
@@ -467,7 +522,6 @@ ui.btnSettings.setOnClickListener{
           CheckBox,
           id = "chkAutoCopy",
           text = "Auto-Copy Original Code (Copy plain code to clipboard before injection)",
-          checked = getPref("autocopy_enabled", true),
           layout_width = "fill",
           layout_height = "wrap",
           layout_marginTop = "10dp",
@@ -499,9 +553,16 @@ ui.btnSettings.setOnClickListener{
       }
     }
 
+    local settingsView = loadlayout(settingsLayout, sUi)
+
+    -- Set initial saved states BEFORE attaching listeners
+    sUi.chkTone.setChecked(getPref("tone_enabled", true))
+    sUi.chkVibrate.setChecked(getPref("vibrate_enabled", true))
+    sUi.chkAutoCopy.setChecked(getPref("autocopy_enabled", true))
+
     local settingsDialog = AlertDialog.Builder(ctx)
       .setTitle("Settings")
-      .setView(loadlayout(settingsLayout, sUi))
+      .setView(settingsView)
       .create()
 
     sUi.chkTone.setOnCheckedChangeListener{
@@ -602,59 +663,61 @@ ui.btnInject.setOnClickListener{
       return
     end
 
-    local originalCode = ""
-    local rf = io.open(targetMainFile, "r")
-    if rf then
-      originalCode = rf:read("*a") or ""
-      rf:close()
-    end
-
-    -- Strict Check: Block if OUR OWN or ANY OTHER auto-update system already exists
-    local existingStatus = detectExistingUpdater(targetFolder, originalCode)
-    if existingStatus == "own" then
+    local currentMainContent = readFileAll(targetMainFile)
+    if not currentMainContent or currentMainContent == "" then
       playTone("error")
-      doVibrate(120)
-      local msg = "Injection cancelled. Our auto-update system is already installed in " .. selectedFolder .. " " .. targetLabel .. ". It cannot be injected again."
+      doVibrate(100)
+      local msg = "Unable to read main.lua from " .. selectedFolder .. " " .. targetLabel .. "."
       speakText(msg)
-      local warnDlg = AlertDialog.Builder(ctx)
-        .setTitle("Already Installed")
-        .setMessage(msg)
-        .setPositiveButton("OK", nil)
-        .create()
-      showDialogSafe(warnDlg, false)
-      return
-    elseif existingStatus == "other" then
-      playTone("error")
-      doVibrate(120)
-      local msg = "Injection blocked. Another auto-update system is already installed in " .. selectedFolder .. " " .. targetLabel .. ". It cannot be injected again."
-      speakText(msg)
-      local blockDlg = AlertDialog.Builder(ctx)
-        .setTitle("Another Updater Detected")
-        .setMessage(msg)
-        .setPositiveButton("OK", nil)
-        .create()
-      showDialogSafe(blockDlg, false)
+      Toast.makeText(ctx, msg, 1).show()
       return
     end
 
-    -- Auto-Copy Original Plain Code BEFORE Encryption (if enabled)
-    local copiedToClipboard = false
-    if getPref("autocopy_enabled", true) and originalCode ~= "" then
-      local copyOk = pcall(function()
-        local clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
-        local clip = ClipData.newPlainText("Original Code - " .. selectedFolder, originalCode)
-        clipboard.setPrimaryClip(clip)
-      end)
-      if copyOk then
-        copiedToClipboard = true
+    -- Step 1: Determine Real Original Code (Auto-Recover if overwriting our own old system)
+    local isOverwrite = false
+    local realOriginalCode = currentMainContent
+
+    if isOurLoaderInstalled(currentMainContent) then
+      isOverwrite = true
+      if not File(targetOldFile).exists() then
+        playTone("error")
+        doVibrate(120)
+        local msg = "Backup file old_main.lua is missing in " .. selectedFolder .. " " .. targetLabel .. ". Overwrite cancelled to keep your files safe."
+        speakText(msg)
+        local errDlg = AlertDialog.Builder(ctx)
+          .setTitle("Backup Missing")
+          .setMessage(msg)
+          .setPositiveButton("OK", nil)
+          .create()
+        showDialogSafe(errDlg, false)
+        return
       end
+
+      local rawOldBackup = readFileAll(targetOldFile)
+      if not rawOldBackup or rawOldBackup == "" then
+        playTone("error")
+        doVibrate(120)
+        local msg = "Failed to read existing backup code. No files were modified."
+        speakText(msg)
+        Toast.makeText(ctx, msg, 1).show()
+        return
+      end
+
+      local decOk, decodedCode = pcall(aesDecryptTagged, rawOldBackup)
+      if not decOk or not decodedCode or decodedCode == "" then
+        playTone("error")
+        doVibrate(120)
+        local msg = "Failed to recover original code from old system. No files were modified."
+        speakText(msg)
+        Toast.makeText(ctx, msg, 1).show()
+        return
+      end
+      realOriginalCode = decodedCode
     end
 
-    -- Encrypt Original Code with AES-128 + GZIP + Base64 and save to old_main.lua
-    local encOk, encryptedBackup = pcall(function()
-      return "aes1:" .. aesEncrypt(originalCode)
-    end)
-    if not encOk or not encryptedBackup then
+    -- Step 2: Prepare BOTH Encrypted Backup and Encrypted Runtime Payload in Memory First
+    local encBackupOk, encryptedBackup = pcall(aesEncryptTagged, realOriginalCode)
+    if not encBackupOk or not encryptedBackup then
       playTone("error")
       doVibrate(100)
       local msg = "Encryption failed. No files were modified."
@@ -663,21 +726,10 @@ ui.btnInject.setOnClickListener{
       return
     end
 
-    local wf = io.open(targetOldFile, "w")
-    if wf then
-      wf:write(encryptedBackup)
-      wf:close()
-    else
-      playTone("error")
-      doVibrate(100)
-      Toast.makeText(ctx, "Error: Failed to write backup file.", 1).show()
-      return
-    end
-
     local toneFlag = getPref("tone_enabled", true) and "true" or "false"
     local vibFlag = getPref("vibrate_enabled", true) and "true" or "false"
 
-    -- Runtime Auto-Updater Template (AES-128 + GZIP + Base64)
+    -- Runtime Auto-Updater Template (Preserves Exact Real Code Execution)
     local rawTemplate = [===[require "import"
 import "com.androlua.Http"
 import "android.widget.Toast"
@@ -687,7 +739,6 @@ import "android.view.WindowManager"
 import "android.os.Handler"
 import "android.os.Looper"
 import "android.os.Build"
-import "android.os.VibrationEffect"
 import "android.content.Context"
 import "android.media.ToneGenerator"
 import "android.media.AudioManager"
@@ -698,6 +749,7 @@ import "java.util.zip.GZIPOutputStream"
 import "java.util.zip.GZIPInputStream"
 import "java.lang.String"
 import "java.lang.Byte"
+import "java.lang.Runnable"
 import "java.lang.reflect.Array"
 import "java.security.SecureRandom"
 import "javax.crypto.Cipher"
@@ -705,9 +757,14 @@ import "javax.crypto.spec.SecretKeySpec"
 import "javax.crypto.spec.IvParameterSpec"
 import "android.util.Base64"
 
+local _argCount = select("#", ...)
+local _argList = {...}
+local _unpack = table.unpack or unpack
+
 local updateURL = "__VERSION_URL__"
 local downloadURL = "__DOWNLOAD_URL__"
 local defaultVersion = "__DEFAULT_VERSION__"
+local mainPath = "__CURRENT_DIR__/main.lua"
 local oldPath = "__CURRENT_DIR__/old_main.lua"
 local versionPath = "__CURRENT_DIR__/version.txt"
 local enableTone = __TONE_FLAG__
@@ -722,7 +779,7 @@ local function getKeyBytes()
   return String(table.concat(c)).getBytes("UTF-8")
 end
 
-local function aesDecode(b64Str)
+local function aesDecodeBytes(b64Str)
   local raw = Base64.decode(b64Str, Base64.DEFAULT)
   local totalLen = Array.getLength(raw)
   local bais = ByteArrayInputStream(raw)
@@ -741,18 +798,46 @@ local function aesDecode(b64Str)
   local buf = Array.newInstance(Byte.TYPE, 4096)
   while true do
     local n = gzis.read(buf, 0, 4096)
-    if n == -1 then break end
+    if n < 0 then break end
     out.write(buf, 0, n)
   end
   gzis.close()
-  return tostring(String(out.toByteArray(), "UTF-8"))
+  return out.toByteArray()
 end
 
-local function aesEncode(plainText)
+local function aesDecodeTagged(content)
+  if content:find("^aes1:") then
+    local arr = aesDecodeBytes(content:sub(6))
+    return tostring(String(arr, "UTF-8")), false
+  elseif content:find("^aesb:") then
+    local arr = aesDecodeBytes(content:sub(6))
+    local len = Array.getLength(arr)
+    local t = {}
+    for i = 0, len - 1 do
+      local b = Array.getByte(arr, i)
+      if b < 0 then b = b + 256 end
+      t[i + 1] = string.char(b)
+    end
+    return table.concat(t), true
+  end
+  return content, (content:sub(1, 4) == "\27Lua")
+end
+
+local function aesEncodeTagged(data)
+  local isBin = (data:sub(1, 4) == "\27Lua") or (data:find("%z") ~= nil)
+  local srcBytes
+  if isBin then
+    local rawOut = ByteArrayOutputStream()
+    for i = 1, #data do rawOut.write(data:byte(i)) end
+    srcBytes = rawOut.toByteArray()
+  else
+    srcBytes = String(data).getBytes("UTF-8")
+  end
+
   local baos = ByteArrayOutputStream()
   local gzos = GZIPOutputStream(baos)
-  local srcBytes = String(plainText or "").getBytes("UTF-8")
-  gzos.write(srcBytes, 0, Array.getLength(srcBytes))
+  local srcLen = Array.getLength(srcBytes)
+  if srcLen > 0 then gzos.write(srcBytes, 0, srcLen) end
   gzos.close()
   local compressed = baos.toByteArray()
 
@@ -766,11 +851,13 @@ local function aesEncode(plainText)
   local combined = ByteArrayOutputStream()
   combined.write(iv, 0, 16)
   combined.write(encrypted, 0, Array.getLength(encrypted))
-  return tostring(Base64.encodeToString(combined.toByteArray(), Base64.NO_WRAP))
+  local b64 = tostring(Base64.encodeToString(combined.toByteArray(), Base64.NO_WRAP))
+  return (isBin and "aesb:" or "aes1:") .. b64
 end
 
 local function showDialogSafe(dialog)
-  if service and dialog then
+  if not dialog then return end
+  if service then
     pcall(function() dialog.getWindow().setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) end)
   end
   pcall(function() dialog.show() end)
@@ -788,7 +875,7 @@ local function playUpdateTone(isSuccess)
 end
 
 local function vibrateUpdate(ms)
-  if not enableVibrate then return end
+  if not enableVibrate or not currentCtx then return end
   pcall(function()
     local vib = nil
     if Build.VERSION.SDK_INT >= 31 then
@@ -798,7 +885,8 @@ local function vibrateUpdate(ms)
     if not vib then vib = currentCtx.getSystemService(Context.VIBRATOR_SERVICE) end
     if vib and vib.hasVibrator() then
       if Build.VERSION.SDK_INT >= 26 then
-        vib.vibrate(VibrationEffect.createOneShot(ms or 70, VibrationEffect.DEFAULT_AMPLITUDE))
+        local ve = luajava.bindClass("android.os.VibrationEffect")
+        vib.vibrate(ve.createOneShot(ms or 70, ve.DEFAULT_AMPLITUDE))
       else
         vib.vibrate(ms or 70)
       end
@@ -806,40 +894,20 @@ local function vibrateUpdate(ms)
   end)
 end
 
--- Execute Target Code
-if File(oldPath).exists() then
-  local f = io.open(oldPath, "r")
-  if f then
-    local content = f:read("*a") or ""
-    f:close()
-    if content:find("^aes1:") then
-      local decOk, rawCode = pcall(aesDecode, content:sub(6))
-      if decOk and rawCode then
-        local executed = false
-        local compiledChunk = load(function()
-          if executed then return nil end
-          executed = true
-          return rawCode
-        end, "=old_main.lua", "bt", _G)
-        if compiledChunk then
-          pcall(compiledChunk)
-        end
-      end
-    else
-      pcall(dofile, oldPath)
-    end
-  end
-end
-
--- Check for Online Updates
+-- Schedule Online Update Check (Non-Blocking)
 Handler(Looper.getMainLooper()).postDelayed(Runnable{run = function()
+  local activeCtx = service or activity or currentCtx
+  if not activeCtx then return end
+  currentCtx = activeCtx
+
   Http.get(updateURL, function(code, response)
     if code == 200 and response then
       local serverFullContent = tostring(response)
+      if serverFullContent:find("^%s*<") then return end
+
       local onlineVersion = serverFullContent:match("([^\r\n]+)") or defaultVersion
       onlineVersion = onlineVersion:gsub("^%s*(.-)%s*$", "%1")
-
-      if #onlineVersion > 15 then return end
+      if onlineVersion == "" or #onlineVersion > 15 then return end
 
       local updateMessage = ""
       local msgStart = serverFullContent:find("[\r\n]")
@@ -848,8 +916,12 @@ Handler(Looper.getMainLooper()).postDelayed(Runnable{run = function()
       end
 
       local f = io.open(versionPath, "r")
-      local localVersion = f and (f:read("*a"):match("([^\r\n]+)") or defaultVersion) or defaultVersion
-      if f then f:close() end
+      local localVersion = defaultVersion
+      if f then
+        local vData = f:read("*a") or ""
+        f:close()
+        localVersion = vData:match("([^\r\n]+)") or defaultVersion
+      end
       localVersion = localVersion:gsub("^%s*(.-)%s*$", "%1")
 
       if onlineVersion ~= localVersion then
@@ -877,18 +949,24 @@ Handler(Looper.getMainLooper()).postDelayed(Runnable{run = function()
           Http.get(downloadURL, function(c, content)
             if c == 200 and content then
               local serverCode = tostring(content)
+              if serverCode == "" or serverCode:find("^%s*<[!hH]") then
+                pcall(function() progressDlg.dismiss() end)
+                Toast.makeText(currentCtx, "Invalid update file received!", 1).show()
+                return
+              end
+
               local encryptedContent = serverCode
-              if not serverCode:find("^aes1:") then
-                local encOk, encData = pcall(aesEncode, serverCode)
+              if not serverCode:find("^aes1:") and not serverCode:find("^aesb:") then
+                local encOk, encData = pcall(aesEncodeTagged, serverCode)
                 if encOk and encData then
-                  encryptedContent = "aes1:" .. encData
+                  encryptedContent = encData
                 end
               end
 
-              local mf = io.open(oldPath, "w")
+              local mf = io.open(oldPath, "wb")
               if mf then mf:write(encryptedContent) mf:close() end
 
-              local vf = io.open(versionPath, "w")
+              local vf = io.open(versionPath, "wb")
               if vf then vf:write(serverFullContent) vf:close() end
 
               pcall(function() progressDlg.dismiss() end)
@@ -911,7 +989,38 @@ Handler(Looper.getMainLooper()).postDelayed(Runnable{run = function()
       end
     end
   end)
-end}, 1500)]===]
+end}, 1500)
+
+-- Execute Real Target Code with Exact Original Path & Arguments
+if File(oldPath).exists() then
+  local f = io.open(oldPath, "rb")
+  if f then
+    local content = f:read("*a") or ""
+    f:close()
+    local decOk, rawCode, isBin = pcall(aesDecodeTagged, content)
+    if decOk and rawCode and rawCode ~= "" then
+      if not isBin then
+        rawCode = rawCode:gsub("^\239\187\191", "")
+      end
+      local chunkName = "@" .. mainPath
+      local executed = false
+      local compiledChunk = load(function()
+        if executed then return nil end
+        executed = true
+        return rawCode
+      end, chunkName, "bt", _G)
+      if not compiledChunk and loadstring then
+        compiledChunk = loadstring(rawCode, chunkName)
+      end
+      if compiledChunk then
+        local results = {pcall(compiledChunk, _unpack(_argList, 1, _argCount))}
+        if results[1] then
+          return _unpack(results, 2)
+        end
+      end
+    end
+  end
+end]===]
 
     local filledTemplate = safeLiteralReplace(rawTemplate, "__VERSION_URL__", versionLink)
     filledTemplate = safeLiteralReplace(filledTemplate, "__DOWNLOAD_URL__", mainLuaLink)
@@ -920,11 +1029,11 @@ end}, 1500)]===]
     filledTemplate = filledTemplate:gsub("__TONE_FLAG__", toneFlag)
     filledTemplate = filledTemplate:gsub("__VIB_FLAG__", vibFlag)
 
-    local payloadOk, encryptedPayload = pcall(aesEncrypt, filledTemplate)
+    local payloadOk, encryptedPayload = pcall(aesEncryptRaw, String(filledTemplate).getBytes("UTF-8"))
     if not payloadOk or not encryptedPayload then
       playTone("error")
       doVibrate(100)
-      Toast.makeText(ctx, "Error: Payload encryption failed!", 1).show()
+      Toast.makeText(ctx, "Error: Payload encryption failed! No files were modified.", 1).show()
       return
     end
 
@@ -941,13 +1050,16 @@ import "javax.crypto.spec.SecretKeySpec"
 import "javax.crypto.spec.IvParameterSpec"
 import "android.util.Base64"
 
-local p = "]===] .. encryptedPayload .. [===["
-local k = {83, 35, 57, 117, 33, 109, 65, 50, 64, 120, 75, 55, 38, 112, 81, 52}
+local _n = select("#", ...)
+local _a = {...}
+local _u = table.unpack or unpack
+local _p = "]===] .. encryptedPayload .. [===["
+local _k = {83, 35, 57, 117, 33, 109, 65, 50, 64, 120, 75, 55, 38, 112, 81, 52}
 
-local function runLoader()
+local function _boot()
   local kc = {}
-  for i = 1, #k do kc[i] = string.char(k[i]) end
-  local raw = Base64.decode(p, Base64.DEFAULT)
+  for i = 1, #_k do kc[i] = string.char(_k[i]) end
+  local raw = Base64.decode(_p, Base64.DEFAULT)
   local totalLen = Array.getLength(raw)
   local bais = ByteArrayInputStream(raw)
   local iv = Array.newInstance(Byte.TYPE, 16)
@@ -965,7 +1077,7 @@ local function runLoader()
   local buf = Array.newInstance(Byte.TYPE, 4096)
   while true do
     local n = gzis.read(buf, 0, 4096)
-    if n == -1 then break end
+    if n < 0 then break end
     out.write(buf, 0, n)
   end
   gzis.close()
@@ -977,27 +1089,55 @@ local function runLoader()
     done = true
     return codeStr
   end, "=main.lua", "bt", _G)
-  if chunk then pcall(chunk) end
+  if not chunk and loadstring then
+    chunk = loadstring(codeStr, "=main.lua")
+  end
+  if chunk then
+    return chunk(_u(_a, 1, _n))
+  end
 end
 
-pcall(runLoader)]===]
+local _res = {pcall(_boot)}
+if _res[1] then
+  return _u(_res, 2)
+end]===]
 
-    local f = io.open(targetMainFile, "w")
-    if f then
-      f:write(bootloaderTemplate)
-      f:close()
-    else
+    -- Step 3: Auto-Copy Original Plain Code BEFORE Writing (if enabled & text)
+    local copiedToClipboard = false
+    if getPref("autocopy_enabled", true) and realOriginalCode ~= "" and not isBinaryLua(realOriginalCode) then
+      local copyOk = pcall(function()
+        local clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
+        local clip = ClipData.newPlainText("Original Code - " .. selectedFolder, realOriginalCode)
+        clipboard.setPrimaryClip(clip)
+      end)
+      if copyOk then
+        copiedToClipboard = true
+      end
+    end
+
+    -- Step 4: If Overwriting Old System, Cleanly Remove Old Files First
+    if isOverwrite then
+      pcall(function() File(targetMainFile).delete() end)
+      pcall(function() File(targetOldFile).delete() end)
+      pcall(function() File(targetVersionFile).delete() end)
+    end
+
+    -- Step 5: Write New Files Cleanly
+    if not writeFileAll(targetOldFile, encryptedBackup) then
+      playTone("error")
+      doVibrate(100)
+      Toast.makeText(ctx, "Error: Failed to write backup file!", 1).show()
+      return
+    end
+
+    if not writeFileAll(targetMainFile, bootloaderTemplate) then
       playTone("error")
       doVibrate(100)
       Toast.makeText(ctx, "Error: main.lua write failed!", 1).show()
       return
     end
 
-    local vf = io.open(targetVersionFile, "w")
-    if vf then
-      vf:write(startVersion)
-      vf:close()
-    else
+    if not writeFileAll(targetVersionFile, startVersion) then
       playTone("error")
       doVibrate(100)
       Toast.makeText(ctx, "Error: version.txt write failed!", 1).show()
@@ -1007,7 +1147,13 @@ pcall(runLoader)]===]
     playTone("success")
     doVibrate(90)
 
-    local successMsg = "Auto-update system has been successfully injected into " .. selectedFolder .. " " .. targetLabel .. "."
+    local successMsg = ""
+    if isOverwrite then
+      successMsg = "The old auto-update system was removed and the new auto-update system has been successfully installed in " .. selectedFolder .. " " .. targetLabel .. "."
+    else
+      successMsg = "Auto-update system has been successfully injected into " .. selectedFolder .. " " .. targetLabel .. "."
+    end
+
     if copiedToClipboard then
       successMsg = successMsg .. " The original code has also been copied to your clipboard."
     end
@@ -1015,7 +1161,7 @@ pcall(runLoader)]===]
     speakText(successMsg)
 
     local successDlg = AlertDialog.Builder(ctx)
-      .setTitle("Injection Successful!")
+      .setTitle(isOverwrite and "System Updated!" or "Injection Successful!")
       .setMessage(successMsg)
       .setPositiveButton("OK", nil)
       .create()
@@ -1031,4 +1177,3 @@ ui.btnGoBack.setOnClickListener{
     end
   end
 }
- 
