@@ -1,1 +1,1034 @@
+-- Smart Auto-Update Injector
+-- Language: AndroLua+ (Lua)
+-- Target: Jieshuo Screen Reader Auto-Update System Injector
+-- Version: 5.0 (AES-128 + GZIP + Strict Guard + Settings + TTS Guidance)
+
+require "import"
+import "android.widget.*"
+import "android.view.*"
+import "android.app.*"
+import "android.os.*"
+import "android.media.ToneGenerator"
+import "android.media.AudioManager"
+import "java.io.File"
+import "java.io.ByteArrayOutputStream"
+import "java.io.ByteArrayInputStream"
+import "java.util.zip.GZIPOutputStream"
+import "java.util.zip.GZIPInputStream"
+import "java.lang.String"
+import "java.lang.Byte"
+import "java.lang.reflect.Array"
+import "java.security.SecureRandom"
+import "javax.crypto.Cipher"
+import "javax.crypto.spec.SecretKeySpec"
+import "javax.crypto.spec.IvParameterSpec"
+import "android.util.Base64"
+import "android.content.Context"
+import "android.content.Intent"
+import "android.net.Uri"
+import "android.content.ClipData"
+import "android.net.ConnectivityManager"
+import "android.net.NetworkInfo"
+
+local ctx = service or activity
+if not ctx then return end
+
+local pluginsPath = "/storage/emulated/0/解说/Plugins/"
+local toolsPath = "/storage/emulated/0/解说/Tools/"
+local currentSearchPath = pluginsPath
+local whatsappNumber = "923261421100"
+
+-- 16-byte AES-128 Key bytes
+local aesKeyTable = {83, 35, 57, 117, 33, 109, 65, 50, 64, 120, 75, 55, 38, 112, 81, 52}
+local function getAesKeyBytes()
+  local chars = {}
+  for i = 1, #aesKeyTable do
+    chars[i] = string.char(aesKeyTable[i])
+  end
+  return String(table.concat(chars)).getBytes("UTF-8")
+end
+
+-- Preferences (Save & Load Settings)
+local prefs = nil
+pcall(function()
+  prefs = ctx.getSharedPreferences("SmartAutoUpdatePrefs", Context.MODE_PRIVATE)
+end)
+
+local function getPref(key, defaultVal)
+  if not prefs then return defaultVal end
+  local ok, val = pcall(function() return prefs.getBoolean(key, defaultVal) end)
+  if ok then return val end
+  return defaultVal
+end
+
+local function setPref(key, val)
+  if not prefs then return end
+  pcall(function()
+    local editor = prefs.edit()
+    editor.putBoolean(key, val)
+    editor.apply()
+  end)
+end
+
+-- TTS Speech Helper (Jieshuo Screen Reader)
+local function speakText(msg)
+  if not msg or msg == "" then return end
+  pcall(function()
+    if service and service.speak then
+      service.speak(tostring(msg))
+    end
+  end)
+end
+
+-- Short Tone Feedback Helper
+local function playTone(toneType)
+  if not getPref("tone_enabled", true) then return end
+  pcall(function()
+    local tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 70)
+    local toneCode = ToneGenerator.TONE_PROP_BEEP
+    if toneType == "open" then
+      toneCode = ToneGenerator.TONE_PROP_ACK
+    elseif toneType == "success" then
+      toneCode = ToneGenerator.TONE_PROP_BEEP2
+    elseif toneType == "error" then
+      toneCode = ToneGenerator.TONE_PROP_NACK
+    end
+    tg.startTone(toneCode, 160)
+    Handler(Looper.getMainLooper()).postDelayed(Runnable{
+      run = function()
+        pcall(function() tg.release() end)
+      end
+    }, 320)
+  end)
+end
+
+-- Vibration Feedback Helper (Android 5 to Android 16 Safe)
+local function doVibrate(durationMs)
+  if not getPref("vibrate_enabled", true) then return end
+  pcall(function()
+    local vibrator = nil
+    if Build.VERSION.SDK_INT >= 31 then
+      local vm = ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE)
+      if vm then vibrator = vm.getDefaultVibrator() end
+    end
+    if not vibrator then
+      vibrator = ctx.getSystemService(Context.VIBRATOR_SERVICE)
+    end
+    if vibrator and vibrator.hasVibrator() then
+      local ms = durationMs or 75
+      if Build.VERSION.SDK_INT >= 26 then
+        vibrator.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+      else
+        vibrator.vibrate(ms)
+      end
+    end
+  end)
+end
+
+-- Safe Dialog Show Function
+local function showDialogSafe(dialog, allowInput)
+  if not dialog then return end
+  if service then
+    pcall(function()
+      dialog.getWindow().setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
+    end)
+  end
+  pcall(function() dialog.show() end)
+  if allowInput then
+    pcall(function()
+      dialog.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+      dialog.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
+    end)
+  end
+end
+
+-- Safe Internet Check
+local function isInternetConnected()
+  local ok, connected = pcall(function()
+    local cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE)
+    if not cm then return false end
+    local activeNetwork = cm.getActiveNetworkInfo()
+    return activeNetwork ~= nil and activeNetwork.isConnected()
+  end)
+  if ok then return connected end
+  return false
+end
+
+-- AES-128 CBC + GZIP + Base64 Encryption
+local function aesEncrypt(plainText)
+  local baos = ByteArrayOutputStream()
+  local gzos = GZIPOutputStream(baos)
+  local srcBytes = String(plainText or "").getBytes("UTF-8")
+  gzos.write(srcBytes, 0, Array.getLength(srcBytes))
+  gzos.close()
+  local compressed = baos.toByteArray()
+
+  local iv = Array.newInstance(Byte.TYPE, 16)
+  SecureRandom().nextBytes(iv)
+
+  local cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+  local keySpec = SecretKeySpec(getAesKeyBytes(), "AES")
+  cipher.init(Cipher.ENCRYPT_MODE, keySpec, IvParameterSpec(iv))
+  local encrypted = cipher.doFinal(compressed)
+
+  local combined = ByteArrayOutputStream()
+  combined.write(iv, 0, 16)
+  combined.write(encrypted, 0, Array.getLength(encrypted))
+  return tostring(Base64.encodeToString(combined.toByteArray(), Base64.NO_WRAP))
+end
+
+-- Strict Existing Auto-Update System Detector
+-- Returns: "own", "other", or "none"
+local function detectExistingUpdater(targetFolder, code)
+  local safeCode = code or ""
+  local lowerCode = safeCode:lower()
+
+  -- 1. Check for OUR OWN auto-update system (v5.0 or previous v4.x)
+  if safeCode:find("SAUI_ENGINE_V5", 1, true)
+    or safeCode:find("Jieshuo Auto Update Loader", 1, true)
+    or safeCode:find("Secure Encryption Wrapper by Mohammad Usman", 1, true)
+    or safeCode:find("^aes1:")
+    or safeCode:find("^xcip:") then
+    return "own"
+  end
+
+  if File(targetFolder .. "/old_main.lua").exists() and File(targetFolder .. "/version.txt").exists() then
+    return "own"
+  end
+
+  -- 2. Check for THIRD-PARTY / OTHER developer auto-update systems
+  local thirdPartyFiles = {
+    "old_main.lua",
+    "main_old.lua",
+    "backup_main.lua",
+    "original_main.lua",
+    "updater.lua",
+    "auto_update.lua",
+    "autoupdate.lua"
+  }
+  for i = 1, #thirdPartyFiles do
+    if File(targetFolder .. "/" .. thirdPartyFiles[i]).exists() then
+      return "other"
+    end
+  end
+
+  local hasVersionFile = File(targetFolder .. "/version.txt").exists()
+    or File(targetFolder .. "/ver.txt").exists()
+  local hasNetworkOrLoader = lowerCode:find("http%.get")
+    or lowerCode:find("http%.download")
+    or lowerCode:find("load%(")
+    or lowerCode:find("loadstring%(")
+
+  if hasVersionFile and hasNetworkOrLoader then
+    return "other"
+  end
+
+  local updaterKeywords = {
+    "updateurl", "versionurl", "update_url", "version_url",
+    "autoupdate", "auto_update", "auto%-update",
+    "checkupdate", "check_update",
+    "onlineversion", "serverversion", "localversion"
+  }
+  for i = 1, #updaterKeywords do
+    if lowerCode:find(updaterKeywords[i]) then
+      return "other"
+    end
+  end
+
+  if (lowerCode:find("http%.get") or lowerCode:find("http%.download"))
+    and (lowerCode:find("update available") or lowerCode:find("new version")) then
+    return "other"
+  end
+
+  return "none"
+end
+
+-- Main UI Layout (Local Namespace, Title Only)
+local ui = {}
+local mainLayout = {
+  ScrollView,
+  layout_width = "fill",
+  layout_height = "fill",
+  fillViewport = true,
+  {
+    LinearLayout,
+    orientation = "vertical",
+    layout_width = "fill",
+    layout_height = "fill",
+    padding = "16dp",
+    {
+      TextView,
+      text = "Smart Auto-Update Injector",
+      textColor = 0xFF009688,
+      textSize = "18sp",
+      gravity = "center",
+      layout_width = "fill",
+      layout_height = "wrap",
+      padding = "6dp",
+    },
+    {
+      EditText, id = "editMainLuaLink", hint = "Main Lua Link", layout_width = "fill", layout_height = "wrap", layout_marginTop = "14dp",
+    },
+    {
+      EditText, id = "editVersionLink", hint = "Version Link", layout_width = "fill", layout_height = "wrap", layout_marginTop = "10dp",
+    },
+    {
+      EditText, id = "editCurrentVersion", text = "1.0", hint = "Current Version", layout_width = "fill", layout_height = "wrap", layout_marginTop = "10dp",
+    },
+    {
+      CheckBox, id = "checkTargetType", text = "Check for Tools (Uncheck for Plugins)", layout_width = "fill", layout_height = "wrap", layout_marginTop = "12dp",
+    },
+    {
+      Button, id = "btnOpenList", text = "Select Target Extension", layout_width = "fill", layout_height = "wrap", layout_marginTop = "8dp",
+    },
+    {
+      EditText, id = "editSelectedName", hint = "Selected Folder", focusable = false, layout_width = "fill", layout_height = "wrap", layout_marginTop = "10dp",
+    },
+    {
+      Button, id = "btnInject", text = "Inject Auto-Update System", backgroundColor = 0xFF009688, textColor = 0xFFFFFFFF, layout_width = "fill", layout_height = "wrap", layout_marginTop = "15dp",
+    },
+    {
+      Button, id = "btnSettings", text = "Settings", layout_width = "fill", layout_height = "wrap", layout_marginTop = "8dp",
+    },
+    {
+      Button, id = "btnGoBack", text = "Close Tool", layout_width = "fill", layout_height = "wrap", layout_marginTop = "8dp",
+    },
+  }
+}
+
+local mainDialog = AlertDialog.Builder(ctx).setView(loadlayout(mainLayout, ui)).create()
+mainDialog.setCancelable(false)
+showDialogSafe(mainDialog, true)
+
+-- Welcome Feedback & Announcement on Open
+Handler(Looper.getMainLooper()).postDelayed(Runnable{
+  run = function()
+    playTone("open")
+    doVibrate(60)
+    speakText("Welcome to Smart Auto-Update Injector.")
+  end
+}, 300)
+
+-- Target Switch (Plugins / Tools)
+ui.checkTargetType.setOnCheckedChangeListener{
+  onCheckedChanged = function(button, isChecked)
+    if isChecked then
+      ui.btnOpenList.setText("Select Target Tool")
+      currentSearchPath = toolsPath
+    else
+      ui.btnOpenList.setText("Select Target Extension")
+      currentSearchPath = pluginsPath
+    end
+    ui.editSelectedName.setText("")
+  end
+}
+
+-- Scan Active Folders Containing main.lua
+local function getFolderList(path)
+  local list = {}
+  local files = File(path).listFiles()
+  if files then
+    for i = 0, #files - 1 do
+      if files[i].isDirectory() then
+        local checkMainFile = File(files[i].getAbsolutePath() .. "/main.lua")
+        if checkMainFile.exists() and checkMainFile.isFile() then
+          table.insert(list, tostring(files[i].getName()))
+        end
+      end
+    end
+  end
+  table.sort(list)
+  return list
+end
+
+ui.btnOpenList.setOnClickListener{
+  onClick = function(v)
+    local items = getFolderList(currentSearchPath)
+    if #items == 0 then
+      playTone("error")
+      doVibrate(80)
+      local msg = "No active folders found with main.lua."
+      speakText(msg)
+      Toast.makeText(ctx, msg, 0).show()
+      return
+    end
+    local listDialog = AlertDialog.Builder(ctx)
+      .setTitle("Choose Target Folder")
+      .setItems(items, function(dialog, which)
+        ui.editSelectedName.setText(items[which + 1])
+      end)
+      .create()
+    showDialogSafe(listDialog, false)
+  end
+}
+
+-- URL & String Escaping Helpers
+local function makeStrictRawLink(url)
+  if not url or url == "" then return "" end
+  url = url:gsub("^%s*(.-)%s*$", "%1")
+  if url:find("github%.com") and not url:find("raw%.githubusercontent%.com") then
+    url = url:gsub("github%.com", "raw.githubusercontent.com"):gsub("/blob/", "/")
+    if url:find("%?") then url = url:match("([^%?]+)") end
+  end
+  return url:gsub(" ", "%%20")
+end
+
+local function escapeLuaString(str)
+  return (str or ""):gsub("\\", "\\\\"):gsub("\"", "\\\""):gsub("\r", ""):gsub("\n", "\\n")
+end
+
+local function safeLiteralReplace(str, placeholder, extraValue)
+  local escapedValue = escapeLuaString(extraValue):gsub("%%", "%%%%")
+  return str:gsub(placeholder, escapedValue)
+end
+
+-- How to Use Dialog (User-Friendly Guide, No Internal Secrets)
+local function openHowToUseDialog()
+  local guideText =
+    "How to Use Smart Auto-Update Injector:\n\n" ..
+    "1. Paste your online Main Lua file link in the first box.\n\n" ..
+    "2. Paste your online Version file link in the second box.\n\n" ..
+    "3. Enter the starting version number (for example, 1.0).\n\n" ..
+    "4. Keep the box unchecked for Plugins, or check it if you want to select from Tools.\n\n" ..
+    "5. Tap Select Target Extension or Select Target Tool and choose your folder.\n\n" ..
+    "6. Tap Inject Auto-Update System to complete setup.\n\n" ..
+    "Tips:\n" ..
+    "- Turn on Auto-Copy in Settings if you want the original code copied to your clipboard before injection.\n" ..
+    "- If an extension or tool already has an auto-update system, the injector will notify you and keep it untouched."
+
+  local guideDialog = AlertDialog.Builder(ctx)
+    .setTitle("How to Use")
+    .setMessage(guideText)
+    .setPositiveButton("OK", nil)
+    .create()
+  showDialogSafe(guideDialog, false)
+end
+
+-- About & Support Dialog
+local function openAboutSupportDialog()
+  local supportDialog = AlertDialog.Builder(ctx)
+    .setTitle("About & Support")
+    .setMessage("Smart Auto-Update Injector\nDeveloper: Mohammad Usman\n\nWhatsApp: +" .. whatsappNumber .. "\n\nFor help, bug reports, or feature requests, contact on WhatsApp.")
+    .setPositiveButton("Copy Number", function()
+      pcall(function()
+        local clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
+        local clip = ClipData.newPlainText("WhatsApp Number", "+" .. whatsappNumber)
+        clipboard.setPrimaryClip(clip)
+      end)
+      playTone("success")
+      speakText("WhatsApp number copied to clipboard.")
+      Toast.makeText(ctx, "Number copied!", 0).show()
+    end)
+    .setNeutralButton("WhatsApp", function()
+      pcall(function()
+        local intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://api.whatsapp.com/send?phone=" .. whatsappNumber))
+        intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        ctx.startActivity(intent)
+      end)
+    end)
+    .setNegativeButton("Close", nil)
+    .create()
+  showDialogSafe(supportDialog, false)
+end
+
+-- Settings Menu Dialog
+ui.btnSettings.setOnClickListener{
+  onClick = function(v)
+    local sUi = {}
+    local settingsLayout = {
+      ScrollView,
+      layout_width = "fill",
+      layout_height = "wrap",
+      {
+        LinearLayout,
+        orientation = "vertical",
+        layout_width = "fill",
+        layout_height = "wrap",
+        padding = "16dp",
+        {
+          CheckBox,
+          id = "chkTone",
+          text = "Tone Feedback (Play short sound on open, inject, and update)",
+          checked = getPref("tone_enabled", true),
+          layout_width = "fill",
+          layout_height = "wrap",
+          layout_marginTop = "4dp",
+        },
+        {
+          CheckBox,
+          id = "chkVibrate",
+          text = "Vibration Feedback (Vibrate on open, inject, and alerts)",
+          checked = getPref("vibrate_enabled", true),
+          layout_width = "fill",
+          layout_height = "wrap",
+          layout_marginTop = "10dp",
+        },
+        {
+          CheckBox,
+          id = "chkAutoCopy",
+          text = "Auto-Copy Original Code (Copy plain code to clipboard before injection)",
+          checked = getPref("autocopy_enabled", true),
+          layout_width = "fill",
+          layout_height = "wrap",
+          layout_marginTop = "10dp",
+        },
+        {
+          Button,
+          id = "btnHowToUse",
+          text = "How to Use",
+          layout_width = "fill",
+          layout_height = "wrap",
+          layout_marginTop = "16dp",
+        },
+        {
+          Button,
+          id = "btnAboutSupport",
+          text = "About & Support",
+          layout_width = "fill",
+          layout_height = "wrap",
+          layout_marginTop = "8dp",
+        },
+        {
+          Button,
+          id = "btnCloseSettings",
+          text = "Close Settings",
+          layout_width = "fill",
+          layout_height = "wrap",
+          layout_marginTop = "8dp",
+        },
+      }
+    }
+
+    local settingsDialog = AlertDialog.Builder(ctx)
+      .setTitle("Settings")
+      .setView(loadlayout(settingsLayout, sUi))
+      .create()
+
+    sUi.chkTone.setOnCheckedChangeListener{
+      onCheckedChanged = function(btn, isChecked)
+        setPref("tone_enabled", isChecked)
+        if isChecked then
+          playTone("open")
+          speakText("Tone enabled.")
+        else
+          speakText("Tone disabled.")
+        end
+      end
+    }
+
+    sUi.chkVibrate.setOnCheckedChangeListener{
+      onCheckedChanged = function(btn, isChecked)
+        setPref("vibrate_enabled", isChecked)
+        if isChecked then
+          doVibrate(60)
+          speakText("Vibration enabled.")
+        else
+          speakText("Vibration disabled.")
+        end
+      end
+    }
+
+    sUi.chkAutoCopy.setOnCheckedChangeListener{
+      onCheckedChanged = function(btn, isChecked)
+        setPref("autocopy_enabled", isChecked)
+        if isChecked then
+          speakText("Auto-copy original code enabled.")
+        else
+          speakText("Auto-copy original code disabled.")
+        end
+      end
+    }
+
+    sUi.btnHowToUse.setOnClickListener{
+      onClick = function()
+        openHowToUseDialog()
+      end
+    }
+
+    sUi.btnAboutSupport.setOnClickListener{
+      onClick = function()
+        openAboutSupportDialog()
+      end
+    }
+
+    sUi.btnCloseSettings.setOnClickListener{
+      onClick = function()
+        pcall(function() settingsDialog.dismiss() end)
+      end
+    }
+
+    showDialogSafe(settingsDialog, false)
+  end
+}
+
+-- Inject Button Handler
+ui.btnInject.setOnClickListener{
+  onClick = function(v)
+    if not isInternetConnected() then
+      playTone("error")
+      doVibrate(100)
+      local msg = "Please turn on your internet connection first."
+      speakText(msg)
+      Toast.makeText(ctx, msg, 1).show()
+      return
+    end
+
+    local versionLink = makeStrictRawLink(tostring(ui.editVersionLink.getText()))
+    local mainLuaLink = makeStrictRawLink(tostring(ui.editMainLuaLink.getText()))
+    local startVersion = tostring(ui.editCurrentVersion.getText()):gsub("^%s*(.-)%s*$", "%1")
+    local selectedFolder = tostring(ui.editSelectedName.getText()):gsub("^%s*(.-)%s*$", "%1")
+    local targetLabel = ui.checkTargetType.isChecked() and "tool" or "extension"
+
+    if versionLink == "" or mainLuaLink == "" or startVersion == "" or selectedFolder == "" then
+      playTone("error")
+      doVibrate(80)
+      local msg = "Please fill in all fields and select a target folder."
+      speakText(msg)
+      Toast.makeText(ctx, msg, 0).show()
+      return
+    end
+
+    local targetFolder = currentSearchPath .. selectedFolder
+    local targetMainFile = targetFolder .. "/main.lua"
+    local targetOldFile = targetFolder .. "/old_main.lua"
+    local targetVersionFile = targetFolder .. "/version.txt"
+
+    if not File(targetMainFile).exists() then
+      playTone("error")
+      doVibrate(100)
+      local msg = "main.lua was not found inside " .. selectedFolder .. " " .. targetLabel .. "."
+      speakText(msg)
+      Toast.makeText(ctx, msg, 1).show()
+      return
+    end
+
+    local originalCode = ""
+    local rf = io.open(targetMainFile, "r")
+    if rf then
+      originalCode = rf:read("*a") or ""
+      rf:close()
+    end
+
+    -- Strict Check: Block if OUR OWN or ANY OTHER auto-update system already exists
+    local existingStatus = detectExistingUpdater(targetFolder, originalCode)
+    if existingStatus == "own" then
+      playTone("error")
+      doVibrate(120)
+      local msg = "Injection cancelled. Our auto-update system is already installed in " .. selectedFolder .. " " .. targetLabel .. ". It cannot be injected again."
+      speakText(msg)
+      local warnDlg = AlertDialog.Builder(ctx)
+        .setTitle("Already Installed")
+        .setMessage(msg)
+        .setPositiveButton("OK", nil)
+        .create()
+      showDialogSafe(warnDlg, false)
+      return
+    elseif existingStatus == "other" then
+      playTone("error")
+      doVibrate(120)
+      local msg = "Injection blocked. Another auto-update system is already installed in " .. selectedFolder .. " " .. targetLabel .. ". It cannot be injected again."
+      speakText(msg)
+      local blockDlg = AlertDialog.Builder(ctx)
+        .setTitle("Another Updater Detected")
+        .setMessage(msg)
+        .setPositiveButton("OK", nil)
+        .create()
+      showDialogSafe(blockDlg, false)
+      return
+    end
+
+    -- Auto-Copy Original Plain Code BEFORE Encryption (if enabled)
+    local copiedToClipboard = false
+    if getPref("autocopy_enabled", true) and originalCode ~= "" then
+      local copyOk = pcall(function()
+        local clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
+        local clip = ClipData.newPlainText("Original Code - " .. selectedFolder, originalCode)
+        clipboard.setPrimaryClip(clip)
+      end)
+      if copyOk then
+        copiedToClipboard = true
+      end
+    end
+
+    -- Encrypt Original Code with AES-128 + GZIP + Base64 and save to old_main.lua
+    local encOk, encryptedBackup = pcall(function()
+      return "aes1:" .. aesEncrypt(originalCode)
+    end)
+    if not encOk or not encryptedBackup then
+      playTone("error")
+      doVibrate(100)
+      local msg = "Encryption failed. No files were modified."
+      speakText(msg)
+      Toast.makeText(ctx, msg, 1).show()
+      return
+    end
+
+    local wf = io.open(targetOldFile, "w")
+    if wf then
+      wf:write(encryptedBackup)
+      wf:close()
+    else
+      playTone("error")
+      doVibrate(100)
+      Toast.makeText(ctx, "Error: Failed to write backup file.", 1).show()
+      return
+    end
+
+    local toneFlag = getPref("tone_enabled", true) and "true" or "false"
+    local vibFlag = getPref("vibrate_enabled", true) and "true" or "false"
+
+    -- Runtime Auto-Updater Template (AES-128 + GZIP + Base64)
+    local rawTemplate = [===[require "import"
+import "com.androlua.Http"
+import "android.widget.Toast"
+import "android.app.AlertDialog"
+import "android.app.ProgressDialog"
+import "android.view.WindowManager"
+import "android.os.Handler"
+import "android.os.Looper"
+import "android.os.Build"
+import "android.os.VibrationEffect"
+import "android.content.Context"
+import "android.media.ToneGenerator"
+import "android.media.AudioManager"
+import "java.io.File"
+import "java.io.ByteArrayOutputStream"
+import "java.io.ByteArrayInputStream"
+import "java.util.zip.GZIPOutputStream"
+import "java.util.zip.GZIPInputStream"
+import "java.lang.String"
+import "java.lang.Byte"
+import "java.lang.reflect.Array"
+import "java.security.SecureRandom"
+import "javax.crypto.Cipher"
+import "javax.crypto.spec.SecretKeySpec"
+import "javax.crypto.spec.IvParameterSpec"
+import "android.util.Base64"
+
+local updateURL = "__VERSION_URL__"
+local downloadURL = "__DOWNLOAD_URL__"
+local defaultVersion = "__DEFAULT_VERSION__"
+local oldPath = "__CURRENT_DIR__/old_main.lua"
+local versionPath = "__CURRENT_DIR__/version.txt"
+local enableTone = __TONE_FLAG__
+local enableVibrate = __VIB_FLAG__
+local kTab = {83, 35, 57, 117, 33, 109, 65, 50, 64, 120, 75, 55, 38, 112, 81, 52}
+
+local currentCtx = service or activity
+
+local function getKeyBytes()
+  local c = {}
+  for i = 1, #kTab do c[i] = string.char(kTab[i]) end
+  return String(table.concat(c)).getBytes("UTF-8")
+end
+
+local function aesDecode(b64Str)
+  local raw = Base64.decode(b64Str, Base64.DEFAULT)
+  local totalLen = Array.getLength(raw)
+  local bais = ByteArrayInputStream(raw)
+  local iv = Array.newInstance(Byte.TYPE, 16)
+  bais.read(iv, 0, 16)
+  local encLen = totalLen - 16
+  local encBytes = Array.newInstance(Byte.TYPE, encLen)
+  bais.read(encBytes, 0, encLen)
+
+  local cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+  cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(getKeyBytes(), "AES"), IvParameterSpec(iv))
+  local compressed = cipher.doFinal(encBytes)
+
+  local gzis = GZIPInputStream(ByteArrayInputStream(compressed))
+  local out = ByteArrayOutputStream()
+  local buf = Array.newInstance(Byte.TYPE, 4096)
+  while true do
+    local n = gzis.read(buf, 0, 4096)
+    if n == -1 then break end
+    out.write(buf, 0, n)
+  end
+  gzis.close()
+  return tostring(String(out.toByteArray(), "UTF-8"))
+end
+
+local function aesEncode(plainText)
+  local baos = ByteArrayOutputStream()
+  local gzos = GZIPOutputStream(baos)
+  local srcBytes = String(plainText or "").getBytes("UTF-8")
+  gzos.write(srcBytes, 0, Array.getLength(srcBytes))
+  gzos.close()
+  local compressed = baos.toByteArray()
+
+  local iv = Array.newInstance(Byte.TYPE, 16)
+  SecureRandom().nextBytes(iv)
+
+  local cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+  cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(getKeyBytes(), "AES"), IvParameterSpec(iv))
+  local encrypted = cipher.doFinal(compressed)
+
+  local combined = ByteArrayOutputStream()
+  combined.write(iv, 0, 16)
+  combined.write(encrypted, 0, Array.getLength(encrypted))
+  return tostring(Base64.encodeToString(combined.toByteArray(), Base64.NO_WRAP))
+end
+
+local function showDialogSafe(dialog)
+  if service and dialog then
+    pcall(function() dialog.getWindow().setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY) end)
+  end
+  pcall(function() dialog.show() end)
+end
+
+local function playUpdateTone(isSuccess)
+  if not enableTone then return end
+  pcall(function()
+    local tg = ToneGenerator(AudioManager.STREAM_NOTIFICATION, 70)
+    tg.startTone(isSuccess and ToneGenerator.TONE_PROP_BEEP2 or ToneGenerator.TONE_PROP_ACK, 160)
+    Handler(Looper.getMainLooper()).postDelayed(Runnable{
+      run = function() pcall(function() tg.release() end) end
+    }, 320)
+  end)
+end
+
+local function vibrateUpdate(ms)
+  if not enableVibrate then return end
+  pcall(function()
+    local vib = nil
+    if Build.VERSION.SDK_INT >= 31 then
+      local vm = currentCtx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE)
+      if vm then vib = vm.getDefaultVibrator() end
+    end
+    if not vib then vib = currentCtx.getSystemService(Context.VIBRATOR_SERVICE) end
+    if vib and vib.hasVibrator() then
+      if Build.VERSION.SDK_INT >= 26 then
+        vib.vibrate(VibrationEffect.createOneShot(ms or 70, VibrationEffect.DEFAULT_AMPLITUDE))
+      else
+        vib.vibrate(ms or 70)
+      end
+    end
+  end)
+end
+
+-- Execute Target Code
+if File(oldPath).exists() then
+  local f = io.open(oldPath, "r")
+  if f then
+    local content = f:read("*a") or ""
+    f:close()
+    if content:find("^aes1:") then
+      local decOk, rawCode = pcall(aesDecode, content:sub(6))
+      if decOk and rawCode then
+        local executed = false
+        local compiledChunk = load(function()
+          if executed then return nil end
+          executed = true
+          return rawCode
+        end, "=old_main.lua", "bt", _G)
+        if compiledChunk then
+          pcall(compiledChunk)
+        end
+      end
+    else
+      pcall(dofile, oldPath)
+    end
+  end
+end
+
+-- Check for Online Updates
+Handler(Looper.getMainLooper()).postDelayed(Runnable{run = function()
+  Http.get(updateURL, function(code, response)
+    if code == 200 and response then
+      local serverFullContent = tostring(response)
+      local onlineVersion = serverFullContent:match("([^\r\n]+)") or defaultVersion
+      onlineVersion = onlineVersion:gsub("^%s*(.-)%s*$", "%1")
+
+      if #onlineVersion > 15 then return end
+
+      local updateMessage = ""
+      local msgStart = serverFullContent:find("[\r\n]")
+      if msgStart then
+        updateMessage = serverFullContent:sub(msgStart + 1):gsub("^%s*(.-)%s*$", "%1")
+      end
+
+      local f = io.open(versionPath, "r")
+      local localVersion = f and (f:read("*a"):match("([^\r\n]+)") or defaultVersion) or defaultVersion
+      if f then f:close() end
+      localVersion = localVersion:gsub("^%s*(.-)%s*$", "%1")
+
+      if onlineVersion ~= localVersion then
+        local msg = "Server Version: " .. onlineVersion .. "\nYour Version: " .. localVersion
+        if updateMessage ~= "" then
+          msg = msg .. "\n\nWhat's New:\n" .. updateMessage
+        end
+
+        playUpdateTone(false)
+        vibrateUpdate(70)
+
+        local builder = AlertDialog.Builder(currentCtx)
+        builder.setTitle("Update Available!")
+        builder.setMessage(msg)
+        builder.setCancelable(false)
+        builder.setPositiveButton("Update", function()
+          local progressDlg = ProgressDialog(currentCtx)
+          progressDlg.setTitle("Updating...")
+          progressDlg.setMessage("Downloading latest version, please wait...")
+          progressDlg.setProgressStyle(ProgressDialog.STYLE_SPINNER)
+          progressDlg.setIndeterminate(true)
+          progressDlg.setCancelable(false)
+          showDialogSafe(progressDlg)
+
+          Http.get(downloadURL, function(c, content)
+            if c == 200 and content then
+              local serverCode = tostring(content)
+              local encryptedContent = serverCode
+              if not serverCode:find("^aes1:") then
+                local encOk, encData = pcall(aesEncode, serverCode)
+                if encOk and encData then
+                  encryptedContent = "aes1:" .. encData
+                end
+              end
+
+              local mf = io.open(oldPath, "w")
+              if mf then mf:write(encryptedContent) mf:close() end
+
+              local vf = io.open(versionPath, "w")
+              if vf then vf:write(serverFullContent) vf:close() end
+
+              pcall(function() progressDlg.dismiss() end)
+              playUpdateTone(true)
+              vibrateUpdate(80)
+
+              local successDlg = AlertDialog.Builder(currentCtx)
+              successDlg.setTitle("Update Complete")
+              successDlg.setMessage("Update completed successfully! Please restart the extension.")
+              successDlg.setPositiveButton("OK", nil)
+              showDialogSafe(successDlg.create())
+            else
+              pcall(function() progressDlg.dismiss() end)
+              Toast.makeText(currentCtx, "Download failed! Please try again.", 1).show()
+            end
+          end)
+        end)
+        builder.setNegativeButton("Later", nil)
+        showDialogSafe(builder.create())
+      end
+    end
+  end)
+end}, 1500)]===]
+
+    local filledTemplate = safeLiteralReplace(rawTemplate, "__VERSION_URL__", versionLink)
+    filledTemplate = safeLiteralReplace(filledTemplate, "__DOWNLOAD_URL__", mainLuaLink)
+    filledTemplate = safeLiteralReplace(filledTemplate, "__DEFAULT_VERSION__", startVersion)
+    filledTemplate = safeLiteralReplace(filledTemplate, "__CURRENT_DIR__", targetFolder)
+    filledTemplate = filledTemplate:gsub("__TONE_FLAG__", toneFlag)
+    filledTemplate = filledTemplate:gsub("__VIB_FLAG__", vibFlag)
+
+    local payloadOk, encryptedPayload = pcall(aesEncrypt, filledTemplate)
+    if not payloadOk or not encryptedPayload then
+      playTone("error")
+      doVibrate(100)
+      Toast.makeText(ctx, "Error: Payload encryption failed!", 1).show()
+      return
+    end
+
+    local bootloaderTemplate = [===[-- SAUI_ENGINE_V5
+require "import"
+import "java.io.ByteArrayOutputStream"
+import "java.io.ByteArrayInputStream"
+import "java.util.zip.GZIPInputStream"
+import "java.lang.String"
+import "java.lang.Byte"
+import "java.lang.reflect.Array"
+import "javax.crypto.Cipher"
+import "javax.crypto.spec.SecretKeySpec"
+import "javax.crypto.spec.IvParameterSpec"
+import "android.util.Base64"
+
+local p = "]===] .. encryptedPayload .. [===["
+local k = {83, 35, 57, 117, 33, 109, 65, 50, 64, 120, 75, 55, 38, 112, 81, 52}
+
+local function runLoader()
+  local kc = {}
+  for i = 1, #k do kc[i] = string.char(k[i]) end
+  local raw = Base64.decode(p, Base64.DEFAULT)
+  local totalLen = Array.getLength(raw)
+  local bais = ByteArrayInputStream(raw)
+  local iv = Array.newInstance(Byte.TYPE, 16)
+  bais.read(iv, 0, 16)
+  local encLen = totalLen - 16
+  local encBytes = Array.newInstance(Byte.TYPE, encLen)
+  bais.read(encBytes, 0, encLen)
+
+  local cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+  cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(String(table.concat(kc)).getBytes("UTF-8"), "AES"), IvParameterSpec(iv))
+  local compressed = cipher.doFinal(encBytes)
+
+  local gzis = GZIPInputStream(ByteArrayInputStream(compressed))
+  local out = ByteArrayOutputStream()
+  local buf = Array.newInstance(Byte.TYPE, 4096)
+  while true do
+    local n = gzis.read(buf, 0, 4096)
+    if n == -1 then break end
+    out.write(buf, 0, n)
+  end
+  gzis.close()
+
+  local codeStr = tostring(String(out.toByteArray(), "UTF-8"))
+  local done = false
+  local chunk = load(function()
+    if done then return nil end
+    done = true
+    return codeStr
+  end, "=main.lua", "bt", _G)
+  if chunk then pcall(chunk) end
+end
+
+pcall(runLoader)]===]
+
+    local f = io.open(targetMainFile, "w")
+    if f then
+      f:write(bootloaderTemplate)
+      f:close()
+    else
+      playTone("error")
+      doVibrate(100)
+      Toast.makeText(ctx, "Error: main.lua write failed!", 1).show()
+      return
+    end
+
+    local vf = io.open(targetVersionFile, "w")
+    if vf then
+      vf:write(startVersion)
+      vf:close()
+    else
+      playTone("error")
+      doVibrate(100)
+      Toast.makeText(ctx, "Error: version.txt write failed!", 1).show()
+      return
+    end
+
+    playTone("success")
+    doVibrate(90)
+
+    local successMsg = "Auto-update system has been successfully injected into " .. selectedFolder .. " " .. targetLabel .. "."
+    if copiedToClipboard then
+      successMsg = successMsg .. " The original code has also been copied to your clipboard."
+    end
+
+    speakText(successMsg)
+
+    local successDlg = AlertDialog.Builder(ctx)
+      .setTitle("Injection Successful!")
+      .setMessage(successMsg)
+      .setPositiveButton("OK", nil)
+      .create()
+    showDialogSafe(successDlg, false)
+  end
+}
+
+-- Close Button
+ui.btnGoBack.setOnClickListener{
+  onClick = function(v)
+    if mainDialog then
+      pcall(function() mainDialog.dismiss() end)
+    end
+  end
+}
  
