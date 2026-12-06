@@ -1,7 +1,7 @@
 -- Smart Auto-Update Injector
 -- Language: AndroLua+ (Lua)
 -- Target: Jieshuo Screen Reader Auto-Update System Injector
--- Version: 5.1 (AES-128 + GZIP + Auto Clean Overwrite + Byte-Safe + Settings + TTS)
+-- Version: 5.2 (Hardened Obfuscated Bootloader + Tamper-Bound SHA-256 AES + Anti-Hook + Auto Clean Overwrite)
 
 require "import"
 import "android.widget.*"
@@ -15,11 +15,13 @@ import "java.io.ByteArrayOutputStream"
 import "java.io.ByteArrayInputStream"
 import "java.util.zip.GZIPOutputStream"
 import "java.util.zip.GZIPInputStream"
+import "java.util.Arrays"
 import "java.lang.String"
 import "java.lang.Byte"
 import "java.lang.Runnable"
 import "java.lang.reflect.Array"
 import "java.security.SecureRandom"
+import "java.security.MessageDigest"
 import "javax.crypto.Cipher"
 import "javax.crypto.spec.SecretKeySpec"
 import "javax.crypto.spec.IvParameterSpec"
@@ -40,14 +42,43 @@ local currentSearchPath = pluginsPath
 local whatsappNumber = "923261421100"
 local legacyXorKey = 85
 
--- 16-byte AES-128 Key bytes
-local aesKeyTable = {83, 35, 57, 117, 33, 109, 65, 50, 64, 120, 75, 55, 38, 112, 81, 52}
-local function getAesKeyBytes()
+-- Legacy v5.0 / v5.1 key (only for recovering old backups during clean overwrite)
+local legacyV51KeyTable = {83, 35, 57, 117, 33, 109, 65, 50, 64, 120, 75, 55, 38, 112, 81, 52}
+local function getLegacyV51KeyBytes()
   local chars = {}
-  for i = 1, #aesKeyTable do
-    chars[i] = string.char(aesKeyTable[i])
+  for i = 1, #legacyV51KeyTable do
+    chars[i] = string.char(legacyV51KeyTable[i])
   end
   return String(table.concat(chars)).getBytes("UTF-8")
+end
+
+-- SHA-256 Helpers
+local function sha256Hex(str)
+  local md = MessageDigest.getInstance("SHA-256")
+  local digest = md.digest(String(str or "").getBytes("UTF-8"))
+  local hex = {}
+  for i = 0, Array.getLength(digest) - 1 do
+    local b = Array.getByte(digest, i)
+    if b < 0 then b = b + 256 end
+    hex[i + 1] = string.format("%02x", b)
+  end
+  return table.concat(hex)
+end
+
+local function sha256Key16(str)
+  local md = MessageDigest.getInstance("SHA-256")
+  local digest = md.digest(String(str or "").getBytes("UTF-8"))
+  return Arrays.copyOf(digest, 16)
+end
+
+-- Dynamic SHA-256 Derived Key for v5.2 Backup (aes2: / aes2b:)
+local function getV52BackupKeyBytes()
+  local s = {114, 71, 145, 92, 168, 83, 129, 104, 177, 68, 154, 99, 141, 76, 162, 119, 136, 85, 171, 108}
+  local t = {}
+  for i = 1, #s do
+    t[i] = string.char((s[i] - (i * 3) - 11) % 256)
+  end
+  return sha256Key16(table.concat(t))
 end
 
 -- Pure Lua XOR (for decoding legacy v4.x xcip backups without bit32 dependency)
@@ -190,8 +221,8 @@ local function isBinaryLua(data)
   return false
 end
 
--- AES-128 CBC + GZIP + Base64 Encryption (Text & Binary Safe)
-local function aesEncryptRaw(srcBytes)
+-- AES-128 CBC + GZIP + Base64 Core (With Custom Key Support)
+local function aesEncryptRawWithKey(srcBytes, keyBytes)
   local baos = ByteArrayOutputStream()
   local gzos = GZIPOutputStream(baos)
   local srcLen = Array.getLength(srcBytes)
@@ -205,7 +236,7 @@ local function aesEncryptRaw(srcBytes)
   SecureRandom().nextBytes(iv)
 
   local cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-  local keySpec = SecretKeySpec(getAesKeyBytes(), "AES")
+  local keySpec = SecretKeySpec(keyBytes, "AES")
   cipher.init(Cipher.ENCRYPT_MODE, keySpec, IvParameterSpec(iv))
   local encrypted = cipher.doFinal(compressed)
 
@@ -215,21 +246,7 @@ local function aesEncryptRaw(srcBytes)
   return tostring(Base64.encodeToString(combined.toByteArray(), Base64.NO_WRAP))
 end
 
-local function aesEncryptTagged(data)
-  local content = data or ""
-  if isBinaryLua(content) then
-    local rawOut = ByteArrayOutputStream()
-    for i = 1, #content do
-      rawOut.write(content:byte(i))
-    end
-    return "aesb:" .. aesEncryptRaw(rawOut.toByteArray())
-  else
-    local srcBytes = String(content).getBytes("UTF-8")
-    return "aes1:" .. aesEncryptRaw(srcBytes)
-  end
-end
-
-local function aesDecryptToByteArray(b64Str)
+local function aesDecryptToByteArrayWithKey(b64Str, keyBytes)
   local raw = Base64.decode(b64Str, Base64.DEFAULT)
   local totalLen = Array.getLength(raw)
   local bais = ByteArrayInputStream(raw)
@@ -240,7 +257,7 @@ local function aesDecryptToByteArray(b64Str)
   bais.read(encBytes, 0, encLen)
 
   local cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-  cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(getAesKeyBytes(), "AES"), IvParameterSpec(iv))
+  cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(iv))
   local compressed = cipher.doFinal(encBytes)
 
   local gzis = GZIPInputStream(ByteArrayInputStream(compressed))
@@ -255,24 +272,73 @@ local function aesDecryptToByteArray(b64Str)
   return out.toByteArray()
 end
 
-local function aesDecryptTagged(taggedStr)
-  if taggedStr:find("^aes1:") then
-    local arr = aesDecryptToByteArray(taggedStr:sub(6))
+local function byteArrayToLuaBin(arr)
+  local len = Array.getLength(arr)
+  local t = {}
+  for i = 0, len - 1 do
+    local b = Array.getByte(arr, i)
+    if b < 0 then b = b + 256 end
+    t[i + 1] = string.char(b)
+  end
+  return table.concat(t)
+end
+
+-- Encrypt Backup with v5.2 Dynamic SHA-256 Key (aes2: / aes2b:)
+local function aesEncryptTaggedV52(data)
+  local content = data or ""
+  local kb = getV52BackupKeyBytes()
+  if isBinaryLua(content) then
+    local rawOut = ByteArrayOutputStream()
+    for i = 1, #content do
+      rawOut.write(content:byte(i))
+    end
+    return "aes2b:" .. aesEncryptRawWithKey(rawOut.toByteArray(), kb)
+  else
+    local srcBytes = String(content).getBytes("UTF-8")
+    return "aes2:" .. aesEncryptRawWithKey(srcBytes, kb)
+  end
+end
+
+-- Decrypt Any Supported Backup Version (v5.2, v5.1/5.0, v4.x, or plain)
+local function decryptAnyBackup(taggedStr)
+  if taggedStr:find("^aes2:") then
+    local arr = aesDecryptToByteArrayWithKey(taggedStr:sub(6), getV52BackupKeyBytes())
+    return tostring(String(arr, "UTF-8"))
+  elseif taggedStr:find("^aes2b:") then
+    local arr = aesDecryptToByteArrayWithKey(taggedStr:sub(7), getV52BackupKeyBytes())
+    return byteArrayToLuaBin(arr)
+  elseif taggedStr:find("^aes1:") then
+    local arr = aesDecryptToByteArrayWithKey(taggedStr:sub(6), getLegacyV51KeyBytes())
     return tostring(String(arr, "UTF-8"))
   elseif taggedStr:find("^aesb:") then
-    local arr = aesDecryptToByteArray(taggedStr:sub(6))
-    local len = Array.getLength(arr)
-    local t = {}
-    for i = 0, len - 1 do
-      local b = Array.getByte(arr, i)
-      if b < 0 then b = b + 256 end
-      t[i + 1] = string.char(b)
-    end
-    return table.concat(t)
+    local arr = aesDecryptToByteArrayWithKey(taggedStr:sub(6), getLegacyV51KeyBytes())
+    return byteArrayToLuaBin(arr)
   elseif taggedStr:find("^xcip:") then
     return decodeLegacyXcip(taggedStr:sub(6))
   end
   return taggedStr
+end
+
+-- Encode Bootloader Strings Using Per-Injection Random Formula
+local function encodeBootStr(str, k1, k2)
+  local t = {}
+  for i = 1, #str do
+    t[i] = tostring((str:byte(i) + (i * k1) + k2) % 256)
+  end
+  return "{" .. table.concat(t, ",") .. "}"
+end
+
+local function generateRandomHexSalt(byteLen)
+  local sr = SecureRandom()
+  local arr = Array.newInstance(Byte.TYPE, byteLen)
+  sr.nextBytes(arr)
+  local hex = {}
+  for i = 0, byteLen - 1 do
+    local b = Array.getByte(arr, i)
+    if b < 0 then b = b + 256 end
+    hex[i + 1] = string.format("%02x", b)
+  end
+  return table.concat(hex)
 end
 
 -- Check ONLY Line 1 of main.lua to see if OUR auto-update bootloader is already installed
@@ -437,6 +503,11 @@ end
 local function safeLiteralReplace(str, placeholder, extraValue)
   local escapedValue = escapeLuaString(extraValue):gsub("%%", "%%%%")
   return str:gsub(placeholder, escapedValue)
+end
+
+local function rawReplace(str, placeholder, value)
+  local safeVal = tostring(value):gsub("%%", "%%%%")
+  return str:gsub(placeholder, safeVal)
 end
 
 -- How to Use Dialog (User-Friendly Guide, No Internal Secrets)
@@ -703,7 +774,7 @@ ui.btnInject.setOnClickListener{
         return
       end
 
-      local decOk, decodedCode = pcall(aesDecryptTagged, rawOldBackup)
+      local decOk, decodedCode = pcall(decryptAnyBackup, rawOldBackup)
       if not decOk or not decodedCode or decodedCode == "" then
         playTone("error")
         doVibrate(120)
@@ -715,8 +786,8 @@ ui.btnInject.setOnClickListener{
       realOriginalCode = decodedCode
     end
 
-    -- Step 2: Prepare BOTH Encrypted Backup and Encrypted Runtime Payload in Memory First
-    local encBackupOk, encryptedBackup = pcall(aesEncryptTagged, realOriginalCode)
+    -- Step 2: Encrypt Original Backup with v5.2 Dynamic SHA-256 Key in Memory First
+    local encBackupOk, encryptedBackup = pcall(aesEncryptTaggedV52, realOriginalCode)
     if not encBackupOk or not encryptedBackup then
       playTone("error")
       doVibrate(100)
@@ -729,7 +800,7 @@ ui.btnInject.setOnClickListener{
     local toneFlag = getPref("tone_enabled", true) and "true" or "false"
     local vibFlag = getPref("vibrate_enabled", true) and "true" or "false"
 
-    -- Runtime Auto-Updater Template (Preserves Exact Real Code Execution)
+    -- Runtime Auto-Updater Template (v5.2 Dynamic SHA-256 + Exact Real Code Execution)
     local rawTemplate = [===[require "import"
 import "com.androlua.Http"
 import "android.widget.Toast"
@@ -747,11 +818,13 @@ import "java.io.ByteArrayOutputStream"
 import "java.io.ByteArrayInputStream"
 import "java.util.zip.GZIPOutputStream"
 import "java.util.zip.GZIPInputStream"
+import "java.util.Arrays"
 import "java.lang.String"
 import "java.lang.Byte"
 import "java.lang.Runnable"
 import "java.lang.reflect.Array"
 import "java.security.SecureRandom"
+import "java.security.MessageDigest"
 import "javax.crypto.Cipher"
 import "javax.crypto.spec.SecretKeySpec"
 import "javax.crypto.spec.IvParameterSpec"
@@ -769,17 +842,36 @@ local oldPath = "__CURRENT_DIR__/old_main.lua"
 local versionPath = "__CURRENT_DIR__/version.txt"
 local enableTone = __TONE_FLAG__
 local enableVibrate = __VIB_FLAG__
-local kTab = {83, 35, 57, 117, 33, 109, 65, 50, 64, 120, 75, 55, 38, 112, 81, 52}
 
 local currentCtx = service or activity
 
-local function getKeyBytes()
+local function getV52KeyBytes()
+  local s = {114, 71, 145, 92, 168, 83, 129, 104, 177, 68, 154, 99, 141, 76, 162, 119, 136, 85, 171, 108}
+  local t = {}
+  for i = 1, #s do
+    t[i] = string.char((s[i] - (i * 3) - 11) % 256)
+  end
+  local md = MessageDigest.getInstance("SHA-256")
+  return Arrays.copyOf(md.digest(String(table.concat(t)).getBytes("UTF-8")), 16)
+end
+
+local function getLegacyV51KeyBytes()
+  local k = {83, 35, 57, 117, 33, 109, 65, 50, 64, 120, 75, 55, 38, 112, 81, 52}
   local c = {}
-  for i = 1, #kTab do c[i] = string.char(kTab[i]) end
+  for i = 1, #k do c[i] = string.char(k[i]) end
   return String(table.concat(c)).getBytes("UTF-8")
 end
 
-local function aesDecodeBytes(b64Str)
+local function wipeBytes(arr)
+  pcall(function()
+    local z = Byte.parseByte("0")
+    for i = 0, Array.getLength(arr) - 1 do
+      Array.setByte(arr, i, z)
+    end
+  end)
+end
+
+local function aesDecodeBytes(b64Str, keyBytes)
   local raw = Base64.decode(b64Str, Base64.DEFAULT)
   local totalLen = Array.getLength(raw)
   local bais = ByteArrayInputStream(raw)
@@ -790,8 +882,9 @@ local function aesDecodeBytes(b64Str)
   bais.read(encBytes, 0, encLen)
 
   local cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-  cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(getKeyBytes(), "AES"), IvParameterSpec(iv))
+  cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(keyBytes, "AES"), IvParameterSpec(iv))
   local compressed = cipher.doFinal(encBytes)
+  wipeBytes(keyBytes)
 
   local gzis = GZIPInputStream(ByteArrayInputStream(compressed))
   local out = ByteArrayOutputStream()
@@ -805,25 +898,35 @@ local function aesDecodeBytes(b64Str)
   return out.toByteArray()
 end
 
+local function bytesToLuaBin(arr)
+  local len = Array.getLength(arr)
+  local t = {}
+  for i = 0, len - 1 do
+    local b = Array.getByte(arr, i)
+    if b < 0 then b = b + 256 end
+    t[i + 1] = string.char(b)
+  end
+  return table.concat(t)
+end
+
 local function aesDecodeTagged(content)
-  if content:find("^aes1:") then
-    local arr = aesDecodeBytes(content:sub(6))
+  if content:find("^aes2:") then
+    local arr = aesDecodeBytes(content:sub(6), getV52KeyBytes())
+    return tostring(String(arr, "UTF-8")), false
+  elseif content:find("^aes2b:") then
+    local arr = aesDecodeBytes(content:sub(7), getV52KeyBytes())
+    return bytesToLuaBin(arr), true
+  elseif content:find("^aes1:") then
+    local arr = aesDecodeBytes(content:sub(6), getLegacyV51KeyBytes())
     return tostring(String(arr, "UTF-8")), false
   elseif content:find("^aesb:") then
-    local arr = aesDecodeBytes(content:sub(6))
-    local len = Array.getLength(arr)
-    local t = {}
-    for i = 0, len - 1 do
-      local b = Array.getByte(arr, i)
-      if b < 0 then b = b + 256 end
-      t[i + 1] = string.char(b)
-    end
-    return table.concat(t), true
+    local arr = aesDecodeBytes(content:sub(6), getLegacyV51KeyBytes())
+    return bytesToLuaBin(arr), true
   end
   return content, (content:sub(1, 4) == "\27Lua")
 end
 
-local function aesEncodeTagged(data)
+local function aesEncodeTaggedV52(data)
   local isBin = (data:sub(1, 4) == "\27Lua") or (data:find("%z") ~= nil)
   local srcBytes
   if isBin then
@@ -844,15 +947,17 @@ local function aesEncodeTagged(data)
   local iv = Array.newInstance(Byte.TYPE, 16)
   SecureRandom().nextBytes(iv)
 
+  local kb = getV52KeyBytes()
   local cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-  cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(getKeyBytes(), "AES"), IvParameterSpec(iv))
+  cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(kb, "AES"), IvParameterSpec(iv))
   local encrypted = cipher.doFinal(compressed)
+  wipeBytes(kb)
 
   local combined = ByteArrayOutputStream()
   combined.write(iv, 0, 16)
   combined.write(encrypted, 0, Array.getLength(encrypted))
   local b64 = tostring(Base64.encodeToString(combined.toByteArray(), Base64.NO_WRAP))
-  return (isBin and "aesb:" or "aes1:") .. b64
+  return (isBin and "aes2b:" or "aes2:") .. b64
 end
 
 local function showDialogSafe(dialog)
@@ -956,8 +1061,9 @@ Handler(Looper.getMainLooper()).postDelayed(Runnable{run = function()
               end
 
               local encryptedContent = serverCode
-              if not serverCode:find("^aes1:") and not serverCode:find("^aesb:") then
-                local encOk, encData = pcall(aesEncodeTagged, serverCode)
+              if not serverCode:find("^aes2:") and not serverCode:find("^aes2b:")
+                and not serverCode:find("^aes1:") and not serverCode:find("^aesb:") then
+                local encOk, encData = pcall(aesEncodeTaggedV52, serverCode)
                 if encOk and encData then
                   encryptedContent = encData
                 end
@@ -998,6 +1104,7 @@ if File(oldPath).exists() then
     local content = f:read("*a") or ""
     f:close()
     local decOk, rawCode, isBin = pcall(aesDecodeTagged, content)
+    content = nil
     if decOk and rawCode and rawCode ~= "" then
       if not isBin then
         rawCode = rawCode:gsub("^\239\187\191", "")
@@ -1012,6 +1119,8 @@ if File(oldPath).exists() then
       if not compiledChunk and loadstring then
         compiledChunk = loadstring(rawCode, chunkName)
       end
+      rawCode = nil
+      collectgarbage("collect")
       if compiledChunk then
         local results = {pcall(compiledChunk, _unpack(_argList, 1, _argCount))}
         if results[1] then
@@ -1029,7 +1138,47 @@ end]===]
     filledTemplate = filledTemplate:gsub("__TONE_FLAG__", toneFlag)
     filledTemplate = filledTemplate:gsub("__VIB_FLAG__", vibFlag)
 
-    local payloadOk, encryptedPayload = pcall(aesEncryptRaw, String(filledTemplate).getBytes("UTF-8"))
+    -- Step 3: Build Hardened, Obfuscated, Tamper-Bound Bootloader (v5.2)
+    local sr = SecureRandom()
+    local k1 = sr.nextInt(210) + 17
+    local k2 = sr.nextInt(210) + 19
+    local dynSalt = generateRandomHexSalt(16)
+
+    local loaderBody = [===[local _n,_a,_u,_bc=select("#",...),{...},table.unpack or unpack,luajava.bindClass local function _d(t,x,y) local r={} for i=1,#t do r[i]=string.char((t[i]-(i*x)-y)%256) end return table.concat(r) end local function _b() local _x,_y=__K1__,__K2__ local _ld=load or loadstring if not _ld then return end if type(debug)=="table" and type(debug.getinfo)=="function" then local _gi=debug.getinfo local function _c(fn) local inf=_gi(fn,"S") return inf and inf.what=="C" end if not (_c(_gi) and _c(_ld) and _c(pcall) and _c(string.char) and _c(table.concat)) then return end end pcall(require,_d(__E_IMP__,_x,_y)) local _S,_By,_Ar,_MD,_Av,_Cp,_Sk,_Iv,_B6,_Fl,_Bo,_Bi,_Gz=_bc(_d(__E_STR__,_x,_y)),_bc(_d(__E_BYT__,_x,_y)),_bc(_d(__E_ARR__,_x,_y)),_bc(_d(__E_MD__,_x,_y)),_bc(_d(__E_AV__,_x,_y)),_bc(_d(__E_CIP__,_x,_y)),_bc(_d(__E_SKS__,_x,_y)),_bc(_d(__E_IV__,_x,_y)),_bc(_d(__E_B64__,_x,_y)),_bc(_d(__E_FIL__,_x,_y)),_bc(_d(__E_BAOS__,_x,_y)),_bc(_d(__E_BAIS__,_x,_y)),_bc(_d(__E_GZIS__,_x,_y)) local _src=nil if type(debug)=="table" and type(debug.getinfo)=="function" then local _inf=debug.getinfo(1,"S") if _inf and _inf.source then local _s=_inf.source if _s:sub(1,1)=="@" then local _fp=_s:sub(2) if _Fl(_fp).exists() then local _f=io.open(_fp,"rb") if _f then _src=_f:read("*a") _f:close() end end elseif _s:find(_d(__E_SIG__,_x,_y),1,true) then _src=_s end end end if not _src then local _fb=_d(__E_PATH__,_x,_y) if _Fl(_fb).exists() then local _f=io.open(_fb,"rb") if _f then _src=_f:read("*a") _f:close() end end end if not _src then return end _src=_src:gsub("^\239\187\191",""):gsub("\r\n","\n"):gsub("\r","\n") local _nm=_src:gsub(_d(__E_PAT__,_x,_y),_d(__E_REP__,_x,_y),1):gsub("%s+$","") _src=nil local _u8=_d(__E_UTF__,_x,_y) local _md=_MD.getInstance(_d(__E_SHA__,_x,_y)) local _dg=_md.digest(_S(_nm).getBytes(_u8)) _nm=nil local _hx={} for i=0,_Ar.getLength(_dg)-1 do local v=_Ar.getByte(_dg,i) if v<0 then v=v+256 end _hx[i+1]=string.format("%02x",v) end local _kb=_Av.copyOf(_md.digest(_S(_d(__E_SALT__,_x,_y)..table.concat(_hx)).getBytes(_u8)),16) _hx=nil _dg=nil local _rw=_B6.decode(_p,_B6.DEFAULT) _p=nil local _tl=_Ar.getLength(_rw) local _bs=_Bi(_rw) local _iv=_Ar.newInstance(_By.TYPE,16) _bs.read(_iv,0,16) local _el=_tl-16 local _eb=_Ar.newInstance(_By.TYPE,_el) _bs.read(_eb,0,_el) local _cp=_Cp.getInstance(_d(__E_ALG__,_x,_y)) _cp.init(_Cp.DECRYPT_MODE,_Sk(_kb,_d(__E_AES__,_x,_y)),_Iv(_iv)) local _cm=_cp.doFinal(_eb) pcall(function() local _z=_By.parseByte("0") for i=0,15 do _Ar.setByte(_kb,i,_z) end end) _kb=nil _rw=nil _eb=nil local _gz=_Gz(_Bi(_cm)) local _ot=_Bo() local _bf=_Ar.newInstance(_By.TYPE,4096) while true do local _r=_gz.read(_bf,0,4096) if _r<0 then break end _ot.write(_bf,0,_r) end _gz.close() _cm=nil local _cs=tostring(_S(_ot.toByteArray(),_u8)) _ot=nil local _dn=false local _cn=_d(__E_CHK__,_x,_y) local _ck=load and load(function() if _dn then return nil end _dn=true return _cs end,_cn,"bt",_G) or (loadstring and loadstring(_cs,_cn)) _cs=nil collectgarbage("collect") if _ck then return _ck(_u(_a,1,_n)) end end local _rs={pcall(_b)} _b=nil if _rs[1] then return _u(_rs,2) end]===]
+
+    loaderBody = rawReplace(loaderBody, "__K1__", k1)
+    loaderBody = rawReplace(loaderBody, "__K2__", k2)
+    loaderBody = rawReplace(loaderBody, "__E_IMP__", encodeBootStr("import", k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_STR__", encodeBootStr("java.lang.String", k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_BYT__", encodeBootStr("java.lang.Byte", k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_ARR__", encodeBootStr("java.lang.reflect.Array", k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_MD__", encodeBootStr("java.security.MessageDigest", k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_AV__", encodeBootStr("java.util.Arrays", k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_CIP__", encodeBootStr("javax.crypto.Cipher", k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_SKS__", encodeBootStr("javax.crypto.spec.SecretKeySpec", k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_IV__", encodeBootStr("javax.crypto.spec.IvParameterSpec", k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_B64__", encodeBootStr("android.util.Base64", k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_FIL__", encodeBootStr("java.io.File", k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_BAOS__", encodeBootStr("java.io.ByteArrayOutputStream", k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_BAIS__", encodeBootStr("java.io.ByteArrayInputStream", k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_GZIS__", encodeBootStr("java.util.zip.GZIPInputStream", k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_SIG__", encodeBootStr("SAUI_ENGINE_V52", k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_PATH__", encodeBootStr(targetMainFile, k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_PAT__", encodeBootStr('local _p="[^"]*"', k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_REP__", encodeBootStr("P", k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_UTF__", encodeBootStr("UTF-8", k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_SHA__", encodeBootStr("SHA-256", k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_SALT__", encodeBootStr(dynSalt, k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_ALG__", encodeBootStr("AES/CBC/PKCS5Padding", k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_AES__", encodeBootStr("AES", k1, k2))
+    loaderBody = rawReplace(loaderBody, "__E_CHK__", encodeBootStr("=main.lua", k1, k2))
+
+    -- Bind AES Payload Key Directly to Bootloader Integrity Hash (Tamper Protection)
+    local canonicalBoot = "-- SAUI_ENGINE_V52\nP\n" .. loaderBody
+    local bootHash = sha256Hex(canonicalBoot)
+    local bootKeyBytes = sha256Key16(dynSalt .. bootHash)
+
+    local payloadOk, encryptedPayload = pcall(aesEncryptRawWithKey, String(filledTemplate).getBytes("UTF-8"), bootKeyBytes)
     if not payloadOk or not encryptedPayload then
       playTone("error")
       doVibrate(100)
@@ -1037,72 +1186,18 @@ end]===]
       return
     end
 
-    local bootloaderTemplate = [===[-- SAUI_ENGINE_V5
-require "import"
-import "java.io.ByteArrayOutputStream"
-import "java.io.ByteArrayInputStream"
-import "java.util.zip.GZIPInputStream"
-import "java.lang.String"
-import "java.lang.Byte"
-import "java.lang.reflect.Array"
-import "javax.crypto.Cipher"
-import "javax.crypto.spec.SecretKeySpec"
-import "javax.crypto.spec.IvParameterSpec"
-import "android.util.Base64"
+    local bootloaderTemplate = "-- SAUI_ENGINE_V52\nlocal _p=\"" .. encryptedPayload .. "\"\n" .. loaderBody
 
-local _n = select("#", ...)
-local _a = {...}
-local _u = table.unpack or unpack
-local _p = "]===] .. encryptedPayload .. [===["
-local _k = {83, 35, 57, 117, 33, 109, 65, 50, 64, 120, 75, 55, 38, 112, 81, 52}
+    -- Self-Verification Before Touching Any File
+    local verifyNorm = bootloaderTemplate:gsub('local _p="[^"]*"', "P", 1):gsub("%s+$", "")
+    if verifyNorm ~= canonicalBoot then
+      playTone("error")
+      doVibrate(100)
+      Toast.makeText(ctx, "Error: Integrity verification failed! No files were modified.", 1).show()
+      return
+    end
 
-local function _boot()
-  local kc = {}
-  for i = 1, #_k do kc[i] = string.char(_k[i]) end
-  local raw = Base64.decode(_p, Base64.DEFAULT)
-  local totalLen = Array.getLength(raw)
-  local bais = ByteArrayInputStream(raw)
-  local iv = Array.newInstance(Byte.TYPE, 16)
-  bais.read(iv, 0, 16)
-  local encLen = totalLen - 16
-  local encBytes = Array.newInstance(Byte.TYPE, encLen)
-  bais.read(encBytes, 0, encLen)
-
-  local cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
-  cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(String(table.concat(kc)).getBytes("UTF-8"), "AES"), IvParameterSpec(iv))
-  local compressed = cipher.doFinal(encBytes)
-
-  local gzis = GZIPInputStream(ByteArrayInputStream(compressed))
-  local out = ByteArrayOutputStream()
-  local buf = Array.newInstance(Byte.TYPE, 4096)
-  while true do
-    local n = gzis.read(buf, 0, 4096)
-    if n < 0 then break end
-    out.write(buf, 0, n)
-  end
-  gzis.close()
-
-  local codeStr = tostring(String(out.toByteArray(), "UTF-8"))
-  local done = false
-  local chunk = load(function()
-    if done then return nil end
-    done = true
-    return codeStr
-  end, "=main.lua", "bt", _G)
-  if not chunk and loadstring then
-    chunk = loadstring(codeStr, "=main.lua")
-  end
-  if chunk then
-    return chunk(_u(_a, 1, _n))
-  end
-end
-
-local _res = {pcall(_boot)}
-if _res[1] then
-  return _u(_res, 2)
-end]===]
-
-    -- Step 3: Auto-Copy Original Plain Code BEFORE Writing (if enabled & text)
+    -- Step 4: Auto-Copy Original Plain Code BEFORE Writing (if enabled & text)
     local copiedToClipboard = false
     if getPref("autocopy_enabled", true) and realOriginalCode ~= "" and not isBinaryLua(realOriginalCode) then
       local copyOk = pcall(function()
@@ -1115,14 +1210,14 @@ end]===]
       end
     end
 
-    -- Step 4: If Overwriting Old System, Cleanly Remove Old Files First
+    -- Step 5: If Overwriting Old System, Cleanly Remove Old Files First
     if isOverwrite then
       pcall(function() File(targetMainFile).delete() end)
       pcall(function() File(targetOldFile).delete() end)
       pcall(function() File(targetVersionFile).delete() end)
     end
 
-    -- Step 5: Write New Files Cleanly
+    -- Step 6: Write New Files Cleanly
     if not writeFileAll(targetOldFile, encryptedBackup) then
       playTone("error")
       doVibrate(100)
