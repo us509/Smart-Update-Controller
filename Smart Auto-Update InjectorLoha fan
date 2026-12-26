@@ -1,7 +1,7 @@
 -- Smart Auto-Update Injector
 -- Language: AndroLua+ (Lua)
 -- Target: Jieshuo Screen Reader Auto-Update System Injector
--- Version: 5.2 (Hardened Obfuscated Bootloader + Tamper-Bound SHA-256 AES + Anti-Hook + Auto Clean Overwrite)
+-- Version: 5.2 (Hardened Obfuscated Bootloader + Tamper-Bound SHA-256 AES + Anti-Hook + Atomic Verified Overwrite)
 
 require "import"
 import "android.widget.*"
@@ -287,6 +287,7 @@ end
 local function aesEncryptTaggedV52(data)
   local content = data or ""
   local kb = getV52BackupKeyBytes()
+  collectgarbage("collect")
   if isBinaryLua(content) then
     local rawOut = ByteArrayOutputStream()
     for i = 1, #content do
@@ -349,7 +350,7 @@ local function isOurLoaderInstalled(code)
   return false
 end
 
--- Safe Binary File Read / Write Helpers
+-- Safe Binary File Read / Atomic Write Helpers
 local function readFileAll(path)
   local f = io.open(path, "rb")
   if not f then return nil end
@@ -358,12 +359,26 @@ local function readFileAll(path)
   return data
 end
 
-local function writeFileAll(path, data)
-  local f = io.open(path, "wb")
+local function writeAtomicFile(targetPath, data)
+  local tmpPath = targetPath .. ".tmp"
+  local f = io.open(tmpPath, "wb")
   if not f then return false end
-  f:write(data)
+  local ok = f:write(data)
+  f:flush()
   f:close()
-  return true
+  if not ok then
+    pcall(function() File(tmpPath).delete() end)
+    return false
+  end
+  local checkData = readFileAll(tmpPath)
+  if not checkData or #checkData ~= #data then
+    pcall(function() File(tmpPath).delete() end)
+    return false
+  end
+  local tf = File(targetPath)
+  local tmpF = File(tmpPath)
+  if tf.exists() then tf.delete() end
+  return tmpF.renameTo(tf)
 end
 
 -- Main UI Layout (Local Namespace, Title Only)
@@ -510,7 +525,7 @@ local function rawReplace(str, placeholder, value)
   return str:gsub(placeholder, safeVal)
 end
 
--- How to Use Dialog (User-Friendly Guide, No Internal Secrets)
+-- How to Use Dialog
 local function openHowToUseDialog()
   local guideText =
     "How to Use Smart Auto-Update Injector:\n\n" ..
@@ -522,7 +537,7 @@ local function openHowToUseDialog()
     "6. Tap Inject Auto-Update System to finish setup.\n\n" ..
     "Tips:\n" ..
     "- Turn on Auto-Copy in Settings to copy your original code to the clipboard before injection.\n" ..
-    "- If an extension or tool already has our older auto-update system, the injector will cleanly upgrade it while keeping your original code intact."
+    "- For large updates (500KB+), upload the new file with the exact same name on GitHub to replace it cleanly."
 
   local guideDialog = AlertDialog.Builder(ctx)
     .setTitle("How to Use")
@@ -626,7 +641,6 @@ ui.btnSettings.setOnClickListener{
 
     local settingsView = loadlayout(settingsLayout, sUi)
 
-    -- Set initial saved states BEFORE attaching listeners
     sUi.chkTone.setChecked(getPref("tone_enabled", true))
     sUi.chkVibrate.setChecked(getPref("vibrate_enabled", true))
     sUi.chkAutoCopy.setChecked(getPref("autocopy_enabled", true))
@@ -672,21 +686,15 @@ ui.btnSettings.setOnClickListener{
     }
 
     sUi.btnHowToUse.setOnClickListener{
-      onClick = function()
-        openHowToUseDialog()
-      end
+      onClick = function() openHowToUseDialog() end
     }
 
     sUi.btnAboutSupport.setOnClickListener{
-      onClick = function()
-        openAboutSupportDialog()
-      end
+      onClick = function() openAboutSupportDialog() end
     }
 
     sUi.btnCloseSettings.setOnClickListener{
-      onClick = function()
-        pcall(function() settingsDialog.dismiss() end)
-      end
+      onClick = function() pcall(function() settingsDialog.dismiss() end) end
     }
 
     showDialogSafe(settingsDialog, false)
@@ -744,7 +752,7 @@ ui.btnInject.setOnClickListener{
       return
     end
 
-    -- Step 1: Determine Real Original Code (Auto-Recover if overwriting our own old system)
+    -- Step 1: Determine Real Original Code
     local isOverwrite = false
     local realOriginalCode = currentMainContent
 
@@ -791,7 +799,7 @@ ui.btnInject.setOnClickListener{
     if not encBackupOk or not encryptedBackup then
       playTone("error")
       doVibrate(100)
-      local msg = "Encryption failed. No files were modified."
+      local msg = "Encryption failed (low memory?). No files were modified."
       speakText(msg)
       Toast.makeText(ctx, msg, 1).show()
       return
@@ -800,7 +808,7 @@ ui.btnInject.setOnClickListener{
     local toneFlag = getPref("tone_enabled", true) and "true" or "false"
     local vibFlag = getPref("vibrate_enabled", true) and "true" or "false"
 
-    -- Runtime Auto-Updater Template (v5.2 Dynamic SHA-256 + Exact Real Code Execution)
+    -- Runtime Auto-Updater Template (v5.2 + Atomic Verified Overwrite + Memory Cleanup)
     local rawTemplate = [===[require "import"
 import "com.androlua.Http"
 import "android.widget.Toast"
@@ -844,6 +852,42 @@ local enableTone = __TONE_FLAG__
 local enableVibrate = __VIB_FLAG__
 
 local currentCtx = service or activity
+
+local function readAllBytesText(p)
+  local f = io.open(p, "rb")
+  if not f then return nil end
+  local d = f:read("*a")
+  f:close()
+  return d
+end
+
+local function writeAtomic(targetPath, data)
+  local tmpPath = targetPath .. ".tmp"
+  local f = io.open(tmpPath, "wb")
+  if not f then return false end
+  local ok = f:write(data)
+  f:flush()
+  f:close()
+  if not ok then
+    pcall(function() File(tmpPath).delete() end)
+    return false
+  end
+  local checkData = readAllBytesText(tmpPath)
+  if not checkData or #checkData ~= #data then
+    pcall(function() File(tmpPath).delete() end)
+    return false
+  end
+  local tf = File(targetPath)
+  local tmpF = File(tmpPath)
+  if tf.exists() then tf.delete() end
+  return tmpF.renameTo(tf)
+end
+
+local function cleanVerStr(s)
+  local cleaned = tostring(s or ""):gsub("^\239\187\191", "")
+  local firstLine = cleaned:match("([^\r\n]+)") or defaultVersion
+  return firstLine:gsub("^%s*(.-)%s*$", "%1")
+end
 
 local function getV52KeyBytes()
   local s = {114, 71, 145, 92, 168, 83, 129, 104, 177, 68, 154, 99, 141, 76, 162, 119, 136, 85, 171, 108}
@@ -927,6 +971,7 @@ local function aesDecodeTagged(content)
 end
 
 local function aesEncodeTaggedV52(data)
+  collectgarbage("collect")
   local isBin = (data:sub(1, 4) == "\27Lua") or (data:find("%z") ~= nil)
   local srcBytes
   if isBin then
@@ -957,6 +1002,7 @@ local function aesEncodeTaggedV52(data)
   combined.write(iv, 0, 16)
   combined.write(encrypted, 0, Array.getLength(encrypted))
   local b64 = tostring(Base64.encodeToString(combined.toByteArray(), Base64.NO_WRAP))
+  collectgarbage("collect")
   return (isBin and "aes2b:" or "aes2:") .. b64
 end
 
@@ -999,112 +1045,139 @@ local function vibrateUpdate(ms)
   end)
 end
 
--- Schedule Online Update Check (Non-Blocking)
+-- Schedule Online Update Check (Verified Atomic Overwrite)
 Handler(Looper.getMainLooper()).postDelayed(Runnable{run = function()
   local activeCtx = service or activity or currentCtx
   if not activeCtx then return end
   currentCtx = activeCtx
 
   Http.get(updateURL, function(code, response)
-    if code == 200 and response then
-      local serverFullContent = tostring(response)
-      if serverFullContent:find("^%s*<") then return end
+    if code ~= 200 or not response then return end
+    local serverFullContent = tostring(response):gsub("^\239\187\191", "")
+    if serverFullContent:find("^%s*<") then return end
 
-      local onlineVersion = serverFullContent:match("([^\r\n]+)") or defaultVersion
-      onlineVersion = onlineVersion:gsub("^%s*(.-)%s*$", "%1")
-      if onlineVersion == "" or #onlineVersion > 15 then return end
+    local onlineVersion = cleanVerStr(serverFullContent)
+    if onlineVersion == "" or #onlineVersion > 15 then return end
 
-      local updateMessage = ""
-      local msgStart = serverFullContent:find("[\r\n]")
-      if msgStart then
-        updateMessage = serverFullContent:sub(msgStart + 1):gsub("^%s*(.-)%s*$", "%1")
+    local updateMessage = ""
+    local msgStart = serverFullContent:find("[\r\n]")
+    if msgStart then
+      updateMessage = serverFullContent:sub(msgStart + 1):gsub("^%s*(.-)%s*$", "%1")
+    end
+
+    local localRaw = readAllBytesText(versionPath)
+    local localVersion = cleanVerStr(localRaw or defaultVersion)
+
+    if onlineVersion ~= localVersion then
+      local msg = "Server Version: " .. onlineVersion .. "\nYour Version: " .. localVersion
+      if updateMessage ~= "" then
+        msg = msg .. "\n\nWhat's New:\n" .. updateMessage
       end
 
-      local f = io.open(versionPath, "r")
-      local localVersion = defaultVersion
-      if f then
-        local vData = f:read("*a") or ""
-        f:close()
-        localVersion = vData:match("([^\r\n]+)") or defaultVersion
-      end
-      localVersion = localVersion:gsub("^%s*(.-)%s*$", "%1")
+      playUpdateTone(false)
+      vibrateUpdate(70)
 
-      if onlineVersion ~= localVersion then
-        local msg = "Server Version: " .. onlineVersion .. "\nYour Version: " .. localVersion
-        if updateMessage ~= "" then
-          msg = msg .. "\n\nWhat's New:\n" .. updateMessage
-        end
+      local builder = AlertDialog.Builder(currentCtx)
+      builder.setTitle("Update Available!")
+      builder.setMessage(msg)
+      builder.setCancelable(false)
+      builder.setPositiveButton("Update", function()
+        local progressDlg = ProgressDialog(currentCtx)
+        progressDlg.setTitle("Updating...")
+        progressDlg.setMessage("Downloading & verifying latest version...")
+        progressDlg.setProgressStyle(ProgressDialog.STYLE_SPINNER)
+        progressDlg.setIndeterminate(true)
+        progressDlg.setCancelable(false)
+        showDialogSafe(progressDlg)
 
-        playUpdateTone(false)
-        vibrateUpdate(70)
+        Http.get(downloadURL, function(c, content)
+          if c ~= 200 or not content then
+            pcall(function() progressDlg.dismiss() end)
+            Toast.makeText(currentCtx, "Download failed! Please check internet.", 1).show()
+            return
+          end
 
-        local builder = AlertDialog.Builder(currentCtx)
-        builder.setTitle("Update Available!")
-        builder.setMessage(msg)
-        builder.setCancelable(false)
-        builder.setPositiveButton("Update", function()
-          local progressDlg = ProgressDialog(currentCtx)
-          progressDlg.setTitle("Updating...")
-          progressDlg.setMessage("Downloading latest version, please wait...")
-          progressDlg.setProgressStyle(ProgressDialog.STYLE_SPINNER)
-          progressDlg.setIndeterminate(true)
-          progressDlg.setCancelable(false)
-          showDialogSafe(progressDlg)
+          local serverCode = tostring(content)
+          content = nil
+          collectgarbage("collect")
 
-          Http.get(downloadURL, function(c, content)
-            if c == 200 and content then
-              local serverCode = tostring(content)
-              if serverCode == "" or serverCode:find("^%s*<[!hH]") then
-                pcall(function() progressDlg.dismiss() end)
-                Toast.makeText(currentCtx, "Invalid update file received!", 1).show()
-                return
-              end
+          if serverCode == "" or #serverCode < 20 or serverCode:find("^%s*<[!hH]") then
+            pcall(function() progressDlg.dismiss() end)
+            Toast.makeText(currentCtx, "Invalid update file received! Old version kept safe.", 1).show()
+            return
+          end
 
-              local encryptedContent = serverCode
-              if not serverCode:find("^aes2:") and not serverCode:find("^aes2b:")
-                and not serverCode:find("^aes1:") and not serverCode:find("^aesb:") then
-                local encOk, encData = pcall(aesEncodeTaggedV52, serverCode)
-                if encOk and encData then
-                  encryptedContent = encData
-                end
-              end
+          local isAlreadyEnc = serverCode:find("^aes2:") or serverCode:find("^aes2b:")
+            or serverCode:find("^aes1:") or serverCode:find("^aesb:")
 
-              local mf = io.open(oldPath, "wb")
-              if mf then mf:write(encryptedContent) mf:close() end
-
-              local vf = io.open(versionPath, "wb")
-              if vf then vf:write(serverFullContent) vf:close() end
-
+          if not isAlreadyEnc and serverCode:sub(1, 4) ~= "\27Lua" then
+            local syntaxOk = load(serverCode, "=verify")
+            if not syntaxOk then
               pcall(function() progressDlg.dismiss() end)
-              playUpdateTone(true)
-              vibrateUpdate(80)
-
-              local successDlg = AlertDialog.Builder(currentCtx)
-              successDlg.setTitle("Update Complete")
-              successDlg.setMessage("Update completed successfully! Please restart the extension.")
-              successDlg.setPositiveButton("OK", nil)
-              showDialogSafe(successDlg.create())
-            else
-              pcall(function() progressDlg.dismiss() end)
-              Toast.makeText(currentCtx, "Download failed! Please try again.", 1).show()
+              Toast.makeText(currentCtx, "Incomplete or corrupted code downloaded! Overwrite cancelled.", 1).show()
+              return
             end
-          end)
+          end
+
+          local origSize = #serverCode
+          local encryptedContent = serverCode
+          if not isAlreadyEnc then
+            local encOk, encData = pcall(aesEncodeTaggedV52, serverCode)
+            serverCode = nil
+            collectgarbage("collect")
+            if not encOk or not encData or encData == "" then
+              pcall(function() progressDlg.dismiss() end)
+              Toast.makeText(currentCtx, "Encryption failed (low memory?). Overwrite cancelled.", 1).show()
+              return
+            end
+            encryptedContent = encData
+          end
+
+          if not writeAtomic(oldPath, encryptedContent) then
+            pcall(function() progressDlg.dismiss() end)
+            Toast.makeText(currentCtx, "Failed to write code file! Check storage permission.", 1).show()
+            return
+          end
+
+          encryptedContent = nil
+          collectgarbage("collect")
+
+          local newVerPayload = onlineVersion .. (updateMessage ~= "" and ("\n" .. updateMessage) or "")
+          if not writeAtomic(versionPath, newVerPayload) then
+            pcall(function() progressDlg.dismiss() end)
+            Toast.makeText(currentCtx, "Code saved, but version.txt failed to update!", 1).show()
+            return
+          end
+
+          local savedVer = cleanVerStr(readAllBytesText(versionPath))
+          pcall(function() progressDlg.dismiss() end)
+
+          if savedVer == onlineVersion then
+            playUpdateTone(true)
+            vibrateUpdate(80)
+            local successDlg = AlertDialog.Builder(currentCtx)
+            successDlg.setTitle("Update Verified & Complete!")
+            successDlg.setMessage("Version " .. onlineVersion .. " and full code (" .. tostring(origSize) .. " bytes) successfully overwritten and verified. Please restart the extension.")
+            successDlg.setPositiveButton("OK", nil)
+            showDialogSafe(successDlg.create())
+          else
+            Toast.makeText(currentCtx, "Verification mismatch! Version was not updated properly.", 1).show()
+          end
         end)
-        builder.setNegativeButton("Later", nil)
-        showDialogSafe(builder.create())
-      end
+      end)
+      builder.setNegativeButton("Later", nil)
+      showDialogSafe(builder.create())
     end
   end)
 end}, 1500)
 
 -- Execute Real Target Code with Exact Original Path & Arguments
 if File(oldPath).exists() then
-  local f = io.open(oldPath, "rb")
-  if f then
-    local content = f:read("*a") or ""
-    f:close()
+  local content = readAllBytesText(oldPath)
+  if content and content ~= "" then
     local decOk, rawCode, isBin = pcall(aesDecodeTagged, content)
     content = nil
+    collectgarbage("collect")
     if decOk and rawCode and rawCode ~= "" then
       if not isBin then
         rawCode = rawCode:gsub("^\239\187\191", "")
@@ -1173,7 +1246,6 @@ end]===]
     loaderBody = rawReplace(loaderBody, "__E_AES__", encodeBootStr("AES", k1, k2))
     loaderBody = rawReplace(loaderBody, "__E_CHK__", encodeBootStr("=main.lua", k1, k2))
 
-    -- Bind AES Payload Key Directly to Bootloader Integrity Hash (Tamper Protection)
     local canonicalBoot = "-- SAUI_ENGINE_V52\nP\n" .. loaderBody
     local bootHash = sha256Hex(canonicalBoot)
     local bootKeyBytes = sha256Key16(dynSalt .. bootHash)
@@ -1188,7 +1260,6 @@ end]===]
 
     local bootloaderTemplate = "-- SAUI_ENGINE_V52\nlocal _p=\"" .. encryptedPayload .. "\"\n" .. loaderBody
 
-    -- Self-Verification Before Touching Any File
     local verifyNorm = bootloaderTemplate:gsub('local _p="[^"]*"', "P", 1):gsub("%s+$", "")
     if verifyNorm ~= canonicalBoot then
       playTone("error")
@@ -1197,7 +1268,7 @@ end]===]
       return
     end
 
-    -- Step 4: Auto-Copy Original Plain Code BEFORE Writing (if enabled & text)
+    -- Step 4: Auto-Copy Original Plain Code BEFORE Writing
     local copiedToClipboard = false
     if getPref("autocopy_enabled", true) and realOriginalCode ~= "" and not isBinaryLua(realOriginalCode) then
       local copyOk = pcall(function()
@@ -1210,29 +1281,22 @@ end]===]
       end
     end
 
-    -- Step 5: If Overwriting Old System, Cleanly Remove Old Files First
-    if isOverwrite then
-      pcall(function() File(targetMainFile).delete() end)
-      pcall(function() File(targetOldFile).delete() end)
-      pcall(function() File(targetVersionFile).delete() end)
-    end
-
-    -- Step 6: Write New Files Cleanly
-    if not writeFileAll(targetOldFile, encryptedBackup) then
+    -- Step 5: Atomic Write & Verify (No premature deletes!)
+    if not writeAtomicFile(targetOldFile, encryptedBackup) then
       playTone("error")
       doVibrate(100)
       Toast.makeText(ctx, "Error: Failed to write backup file!", 1).show()
       return
     end
 
-    if not writeFileAll(targetMainFile, bootloaderTemplate) then
+    if not writeAtomicFile(targetMainFile, bootloaderTemplate) then
       playTone("error")
       doVibrate(100)
       Toast.makeText(ctx, "Error: main.lua write failed!", 1).show()
       return
     end
 
-    if not writeFileAll(targetVersionFile, startVersion) then
+    if not writeAtomicFile(targetVersionFile, startVersion) then
       playTone("error")
       doVibrate(100)
       Toast.makeText(ctx, "Error: version.txt write failed!", 1).show()
@@ -1244,9 +1308,9 @@ end]===]
 
     local successMsg = ""
     if isOverwrite then
-      successMsg = "The old auto-update system was removed and the new auto-update system has been successfully installed in " .. selectedFolder .. " " .. targetLabel .. "."
+      successMsg = "The old auto-update system was cleanly upgraded and verified in " .. selectedFolder .. " " .. targetLabel .. "."
     else
-      successMsg = "Auto-update system has been successfully injected into " .. selectedFolder .. " " .. targetLabel .. "."
+      successMsg = "Auto-update system has been successfully injected and verified in " .. selectedFolder .. " " .. targetLabel .. "."
     end
 
     if copiedToClipboard then
